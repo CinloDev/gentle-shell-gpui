@@ -908,8 +908,8 @@ impl TerminalView {
     }
 
     /// Paste (⌘V; Ctrl+Shift+V or Shift+Insert off macOS, Ctrl+V too on
-    /// Windows): the clipboard's text to the shell, bracketed when the
-    /// program asked for it.
+    /// Windows outside a full-screen program): the clipboard's text to the
+    /// shell, bracketed when the program asked for it.
     fn paste(&mut self, _: &keys::Paste, _: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
         let Some(text) = cx
@@ -1689,6 +1689,7 @@ impl Render for TerminalView {
         let geometry = self.geometry.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
+        let alt_screen = self.term.lock().mode().contains(TermMode::ALT_SCREEN);
 
         let grid = canvas(
             move |bounds, _window, _cx| {
@@ -1724,7 +1725,7 @@ impl Render for TerminalView {
         let terminal = div()
             .id("terminal")
             .debug_selector(|| "terminal-input".into())
-            .key_context(keys::CONTEXT)
+            .key_context(keys::key_context(alt_screen))
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
