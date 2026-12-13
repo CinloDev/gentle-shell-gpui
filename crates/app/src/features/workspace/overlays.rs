@@ -22,8 +22,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match &overlay {
-            // Their query took the keyboard as they were built.
-            Overlay::Palette(_) | Overlay::Explorer(_) => {}
+            // Their query (Configuration's search) took the keyboard as they
+            // were built.
+            Overlay::Palette(_) | Overlay::Explorer(_) | Overlay::Settings(_) => {}
             Overlay::Review(view) => view.focus_handle(cx).focus(window, cx),
             Overlay::Welcome(view) => view.read(cx).focus_handle().clone().focus(window, cx),
             // No focusable root of their own: the workspace's, which the
@@ -1765,6 +1766,85 @@ mod tests {
                 workspace.read(cx).overlay.is_none(),
                 "Esc closed the screen"
             );
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Configuration takes the keyboard as it opens: its search field holds
+    /// it (not the workspace behind the screen), so typing searches, Tab
+    /// stays in the field instead of walking the tree behind the modal, Esc
+    /// still closes the screen and closing gives the keyboard back to the
+    /// pane.
+    #[gpui::test]
+    fn configuration_search_takes_the_keyboard(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-settings-focus-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::settings::InertSettingsProbes);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let (window, _) = cx
+            .update(|cx| {
+                let workspace = workspace.clone();
+                gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let pane = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                ws.panes[&ws.focused_pane().unwrap()].item.focus.clone()
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, _| assert!(pane.is_focused(window)));
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        let search = cx.update(|_, cx| {
+            let Some((Overlay::Settings(view), _)) = &workspace.read(cx).overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            view.read(cx).search_focus(cx)
+        });
+        cx.update(|window, cx| {
+            assert!(search.is_focused(window), "the search took the keyboard");
+            assert!(
+                !workspace.read(cx).focus.is_focused(window) && !pane.is_focused(window),
+                "nothing behind the screen holds the keyboard"
+            );
+        });
+
+        cx.simulate_keystrokes("tab");
+        draw(&mut cx);
+        cx.update(|window, _| {
+            assert!(search.is_focused(window), "Tab stayed in the screen");
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
+            assert!(pane.is_focused(window), "closing gave it back to the pane");
         });
         std::fs::remove_dir_all(&root).unwrap();
     }

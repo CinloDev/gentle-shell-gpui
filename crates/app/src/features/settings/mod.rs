@@ -197,6 +197,8 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder(crate::shared::language::text(cx, "settings.nav.find"))
         });
+        // The screen takes the keyboard as it opens: typing searches it.
+        settings_search.update(cx, |state, cx| state.focus(window, cx));
         let settings_search_subscription = cx.subscribe(
             &settings_search,
             |this, input, event: &InputEvent, cx| match event {
@@ -431,6 +433,13 @@ impl SettingsView {
     #[cfg(test)]
     pub fn files_sidebar(&self) -> bool {
         self.files_sidebar
+    }
+
+    /// The rail's search field; used by tests to check it takes the keyboard
+    /// when the screen opens.
+    #[cfg(test)]
+    pub fn search_focus(&self, cx: &App) -> FocusHandle {
+        self.settings_search.focus_handle(cx)
     }
 
     #[cfg(test)]
