@@ -197,8 +197,12 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder(crate::shared::language::text(cx, "settings.nav.find"))
         });
-        // The screen takes the keyboard as it opens: typing searches it.
-        settings_search.update(cx, |state, cx| state.focus(window, cx));
+        // The screen takes the keyboard as it opens: typing searches it. A
+        // narrow window draws no search until its category picker opens, so
+        // the workspace keeps the keyboard there (`show_overlay`).
+        if !view::compact(window) {
+            settings_search.update(cx, |state, cx| state.focus(window, cx));
+        }
         let settings_search_subscription = cx.subscribe(
             &settings_search,
             |this, input, event: &InputEvent, cx| match event {
@@ -435,9 +439,8 @@ impl SettingsView {
         self.files_sidebar
     }
 
-    /// The rail's search field; used by tests to check it takes the keyboard
-    /// when the screen opens.
-    #[cfg(test)]
+    /// The rail's search field, which takes the keyboard when the screen
+    /// opens wide enough to draw it.
     pub fn search_focus(&self, cx: &App) -> FocusHandle {
         self.settings_search.focus_handle(cx)
     }
