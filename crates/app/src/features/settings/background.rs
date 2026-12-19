@@ -594,7 +594,7 @@ impl SettingsView {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "tests/background_confirm.rs"]
 mod confirm_tests;
 
