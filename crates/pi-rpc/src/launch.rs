@@ -1793,13 +1793,16 @@ fn resolve_base(
     if let (Some(file), Some(fresh)) = (&file, &fresh) {
         save_login_path(file, &source, fresh);
     }
+    // A read that failed or timed out (a busy machine right after login)
+    // isn't the answer for the whole run: the next miss reads it again.
+    base.provisional = fresh.is_none();
     let value = merge_login(fresh);
     base.value = Some(value.clone());
     value
 }
 
 /// The run started on the saved login PATH and the fresh read hasn't
-/// answered: read the login shell now (a program wasn't found, and an
+/// answered, or the login shell read failed: read the login shell now (a program wasn't found, and an
 /// install since the last launch may have added its folder) and keep what it
 /// found. Whether the PATH may have changed; `false` once it is a fresh read.
 fn confirm_base(
@@ -1812,12 +1815,13 @@ fn confirm_base(
     if !base.provisional {
         return false;
     }
-    base.provisional = false;
     // The background read, still running, is dropped: this one answers.
     base.generation += 1;
     let Some(fresh) = login(&source) else {
+        // Still unconfirmed: the next miss tries again.
         return false;
     };
+    base.provisional = false;
     if let Some(file) = &file {
         save_login_path(file, &source, &fresh);
     }
@@ -2542,6 +2546,51 @@ mod tests {
         assert_eq!(path, merge_login(None));
         assert!(!none.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A login shell read that fails or times out with no saved login PATH
+    /// (a busy machine right after login, #1440) is not the answer for the
+    /// rest of the run: the next miss (Try again) reads the shell again and
+    /// keeps what it finds. A shell that keeps failing is read again on
+    /// each miss, never on a hit.
+    #[test]
+    fn a_failed_login_shell_is_read_again_on_the_next_miss() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("retry");
+        // The first run fails, as one timing out does; later ones answer.
+        let shell = fake_shell(
+            &dir,
+            r#"[ "$n" = 1 ] && exit 1; printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /fresh/bin"#,
+        );
+        let file = dir.join("login-path.json");
+        let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+
+        assert_eq!(base(), merge_login(None));
+        assert_eq!(runs(&shell), 1);
+        assert!(confirm(), "the failed read was tried again");
+        assert_eq!(first_dir(&base()), Path::new("/fresh/bin"));
+        assert_eq!(runs(&shell), 2);
+        assert_eq!(
+            saved_login_path(&file, &shell),
+            Some(OsString::from("/fresh/bin"))
+        );
+        assert!(!confirm(), "a fresh PATH isn't read again");
+        assert_eq!(runs(&shell), 2);
+
+        static FAILING: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let broken_dir = login_dir("retry-broken");
+        let broken = fake_shell(&broken_dir, "exit 1");
+        let base = || resolve_base(&FAILING, None, broken.clone(), login_shell_path);
+        let confirm = || confirm_base(&FAILING, None, broken.clone(), login_shell_path);
+        assert_eq!(base(), merge_login(None));
+        assert_eq!(base(), merge_login(None));
+        assert_eq!(runs(&broken), 1, "a hit doesn't read the shell");
+        assert!(!confirm());
+        assert!(!confirm());
+        assert_eq!(runs(&broken), 3, "each miss reads it again");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&broken_dir).unwrap();
     }
 
     /// After `forget_cached` (something was installed) the login PATH is
