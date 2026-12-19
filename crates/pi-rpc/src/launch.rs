@@ -2588,7 +2588,10 @@ mod tests {
         // Past the retry delay, without waiting for it.
         let age = |state: &Mutex<BasePath>| {
             let mut base = state.lock().unwrap();
-            base.failed_at = base.failed_at.map(|at| at - FAILED_READ_RETRY);
+            // `None` (a clock younger than the delay) counts as past it too.
+            base.failed_at = base
+                .failed_at
+                .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
         };
         assert_eq!(base(), merge_login(None));
         assert_eq!(runs(&shell), 1);
@@ -2622,6 +2625,24 @@ mod tests {
         assert_eq!(runs(&broken), 3, "and again after the delay");
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&broken_dir).unwrap();
+    }
+
+    /// `forget_cached` lifts the retry delay of a failed read: the next use
+    /// reads the login shell at once, not [`FAILED_READ_RETRY`] later.
+    #[test]
+    fn forgetting_lifts_the_failed_read_delay() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("forget-failed");
+        let shell = fake_shell(
+            &dir,
+            r#"[ "$n" = 1 ] && exit 1; printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /fresh/bin"#,
+        );
+        let base = || resolve_base(&STATE, None, shell.clone(), login_shell_path);
+        assert_eq!(base(), merge_login(None));
+        STATE.lock().unwrap().forget();
+        assert_eq!(first_dir(&base()), Path::new("/fresh/bin"));
+        assert_eq!(runs(&shell), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// After `forget_cached` (something was installed) the login PATH is
