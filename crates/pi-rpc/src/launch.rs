@@ -1672,6 +1672,16 @@ pub fn output_within(
         match exited {
             Some((_, at)) if at.elapsed() >= DRAIN_GRACE => break,
             None if Instant::now() >= deadline => {
+                // A child leading its own process group (the login shell)
+                // takes what it started with it, or one that inherited stdout
+                // would outlive the run.
+                #[cfg(unix)]
+                // SAFETY: plain syscall on a pid we own; for a child that
+                // isn't a group leader there is no such group and it fails
+                // harmlessly (ESRCH).
+                unsafe {
+                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -1784,13 +1794,16 @@ fn resolve_base(
         base.provisional = true;
         let generation = base.generation;
         std::thread::spawn(move || {
-            let Some(fresh) = login(&source) else {
-                return;
-            };
+            let fresh = login(&source);
             let mut base = state.lock().unwrap_or_else(|e| e.into_inner());
             if base.generation != generation {
                 return;
             }
+            let Some(fresh) = fresh else {
+                // Still the saved PATH, read again only after the delay.
+                base.failed_at = Some(std::time::Instant::now());
+                return;
+            };
             if fresh != saved {
                 save_login_path(&file, &source, &fresh);
             }
@@ -2046,6 +2059,22 @@ fn login_shell_path(shell: &str) -> Option<OsString> {
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // Its own session, so a run past the deadline is killed with what its rc
+    // files started (`output_within` kills the group the session leads).
+    // Not just its own process group: an interactive zsh in a background
+    // group of the terminal the app was started from waits to take that
+    // terminal and never answers; with no controlling terminal it can't.
+    #[cfg(unix)]
+    // SAFETY: `setsid` is async-signal-safe, the only kind of call allowed
+    // between fork and exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let (_, out) = output_within(&mut command, LOGIN_PATH_TIMEOUT)?;
     let start = out.find(START)? + START.len();
     let end = out[start..].find(END)? + start;
@@ -2223,6 +2252,39 @@ mod tests {
         let out = output_within(&mut command, std::time::Duration::from_millis(300));
         assert_eq!(out, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A run killed at its deadline takes the processes it started with it
+    /// when it leads its own process group (a login shell whose rc file
+    /// started one that inherited stdout), so none is left holding the pipe.
+    #[cfg(unix)]
+    #[test]
+    fn output_within_kills_the_process_group_of_a_run_past_its_deadline() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = login_dir("killpg");
+        let pid_file = dir.join("pid");
+        let mut command = crate::command("/bin/sh");
+        command
+            .args(["-c", r#"sleep 30 & echo $! > "$1"; wait"#, "sh"])
+            .arg(&pid_file)
+            .process_group(0);
+        let out = output_within(&mut command, Duration::from_millis(500));
+        assert_eq!(out, None);
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // SAFETY: signal 0 only checks that `pid` exists; nothing is sent.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background child outlived the run"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2564,6 +2626,39 @@ mod tests {
         );
         assert_eq!(path, merge_login(None));
         assert!(!none.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A background read of the login shell that fails (or times out) on a
+    /// saved login PATH delays the next read like any failed one: a miss
+    /// right after it doesn't run the shell, one past [`FAILED_READ_RETRY`]
+    /// does.
+    #[test]
+    fn a_failed_background_read_delays_the_next_one() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("failed-background");
+        let shell = fake_shell(&dir, "exit 1");
+        let file = dir.join("login-path.json");
+        save_login_path(&file, &shell, OsStr::new("/saved/bin"));
+        let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+
+        assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
+        wait_until("the background read", || runs(&shell) == 1);
+        // Past the run's drain grace: the read has come back empty.
+        std::thread::sleep(DRAIN_GRACE * 3);
+        assert!(!confirm());
+        assert_eq!(runs(&shell), 1, "not again right after the failure");
+        {
+            let mut base = STATE.lock().unwrap();
+            // `None` (a clock younger than the delay) counts as past it too.
+            base.failed_at = base
+                .failed_at
+                .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
+        }
+        assert!(!confirm());
+        assert_eq!(runs(&shell), 2, "read again after the delay");
+        assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
