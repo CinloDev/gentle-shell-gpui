@@ -1715,9 +1715,17 @@ struct BasePath {
     /// takes it, and none after `forget_cached`, which wants a fresh read.
     offered: bool,
     /// `value` is still the saved login PATH: the background read hasn't
-    /// answered yet, so a program missing from it may be in the fresh one.
+    /// answered yet, or the login shell read failed, so a program missing
+    /// from it may be in a fresh one.
     provisional: bool,
+    /// When the last login shell read failed: a miss reads it again only
+    /// [`FAILED_READ_RETRY`] later, so a shell that always fails or hangs
+    /// doesn't cost every lookup a run of up to [`LOGIN_PATH_TIMEOUT`].
+    failed_at: Option<std::time::Instant>,
 }
+
+/// How long after a failed login shell read a miss reads it again.
+const FAILED_READ_RETRY: Duration = Duration::from_secs(30);
 
 impl BasePath {
     const fn new() -> Self {
@@ -1726,6 +1734,7 @@ impl BasePath {
             generation: 0,
             offered: false,
             provisional: false,
+            failed_at: None,
         }
     }
 
@@ -1734,6 +1743,7 @@ impl BasePath {
         self.generation += 1;
         self.offered = true;
         self.provisional = false;
+        self.failed_at = None;
     }
 }
 
@@ -1796,15 +1806,18 @@ fn resolve_base(
     // A read that failed or timed out (a busy machine right after login)
     // isn't the answer for the whole run: the next miss reads it again.
     base.provisional = fresh.is_none();
+    base.failed_at = fresh.is_none().then(std::time::Instant::now);
     let value = merge_login(fresh);
     base.value = Some(value.clone());
     value
 }
 
 /// The run started on the saved login PATH and the fresh read hasn't
-/// answered, or the login shell read failed: read the login shell now (a program wasn't found, and an
-/// install since the last launch may have added its folder) and keep what it
-/// found. Whether the PATH may have changed; `false` once it is a fresh read.
+/// answered, or the login shell read failed (again only
+/// [`FAILED_READ_RETRY`] after a failure): read the login shell now (a
+/// program wasn't found, and an install since the last launch may have
+/// added its folder) and keep what it found. Whether the PATH may have
+/// changed; `false` once it is a fresh read.
 fn confirm_base(
     state: &'static Mutex<BasePath>,
     file: Option<PathBuf>,
@@ -1812,16 +1825,22 @@ fn confirm_base(
     login: fn(&str) -> Option<OsString>,
 ) -> bool {
     let mut base = state.lock().unwrap_or_else(|e| e.into_inner());
-    if !base.provisional {
+    if !base.provisional
+        || base
+            .failed_at
+            .is_some_and(|failed| failed.elapsed() < FAILED_READ_RETRY)
+    {
         return false;
     }
     // The background read, still running, is dropped: this one answers.
     base.generation += 1;
     let Some(fresh) = login(&source) else {
-        // Still unconfirmed: the next miss tries again.
+        // Still unconfirmed: a later miss tries again.
+        base.failed_at = Some(std::time::Instant::now());
         return false;
     };
     base.provisional = false;
+    base.failed_at = None;
     if let Some(file) = &file {
         save_login_path(file, &source, &fresh);
     }
@@ -2550,9 +2569,9 @@ mod tests {
 
     /// A login shell read that fails or times out with no saved login PATH
     /// (a busy machine right after login, #1440) is not the answer for the
-    /// rest of the run: the next miss (Try again) reads the shell again and
-    /// keeps what it finds. A shell that keeps failing is read again on
-    /// each miss, never on a hit.
+    /// rest of the run: a miss (Try again) past [`FAILED_READ_RETRY`] reads
+    /// the shell again and keeps what it finds. A shell that keeps failing
+    /// is read again at most once per [`FAILED_READ_RETRY`], never on a hit.
     #[test]
     fn a_failed_login_shell_is_read_again_on_the_next_miss() {
         static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
@@ -2566,8 +2585,16 @@ mod tests {
         let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
         let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
 
+        // Past the retry delay, without waiting for it.
+        let age = |state: &Mutex<BasePath>| {
+            let mut base = state.lock().unwrap();
+            base.failed_at = base.failed_at.map(|at| at - FAILED_READ_RETRY);
+        };
         assert_eq!(base(), merge_login(None));
         assert_eq!(runs(&shell), 1);
+        assert!(!confirm(), "not again right away");
+        assert_eq!(runs(&shell), 1);
+        age(&STATE);
         assert!(confirm(), "the failed read was tried again");
         assert_eq!(first_dir(&base()), Path::new("/fresh/bin"));
         assert_eq!(runs(&shell), 2);
@@ -2586,9 +2613,13 @@ mod tests {
         assert_eq!(base(), merge_login(None));
         assert_eq!(base(), merge_login(None));
         assert_eq!(runs(&broken), 1, "a hit doesn't read the shell");
+        age(&FAILING);
         assert!(!confirm());
         assert!(!confirm());
-        assert_eq!(runs(&broken), 3, "each miss reads it again");
+        assert_eq!(runs(&broken), 2, "a burst of misses reads it once");
+        age(&FAILING);
+        assert!(!confirm());
+        assert_eq!(runs(&broken), 3, "and again after the delay");
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&broken_dir).unwrap();
     }
