@@ -1536,6 +1536,17 @@ impl TerminalView {
         }
     }
 
+    /// PR #1310, round 5: whether the program asked for its keys told apart
+    /// (`modifyOtherKeys`, or the kitty keyboard protocol's disambiguate
+    /// flag): then a Ctrl+Shift key is not its Ctrl key's control byte.
+    fn keys_disambiguated(&self) -> bool {
+        let term = self.term.lock();
+        term.modify_other_keys().is_some()
+            || term
+                .keyboard_mode()
+                .contains(rio_vt::ansi::KeyboardModes::DISAMBIGUATE_ESC_CODES)
+    }
+
     /// A key the shell owns, sent once. A composition in progress keeps it,
     /// as it keeps every other key in `on_key_down`.
     fn shell_key(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
@@ -1560,7 +1571,8 @@ impl TerminalView {
             return;
         }
         let app_cursor = self.term.lock().mode().contains(Mode::APP_CURSOR);
-        if let Some(bytes) = keys::key_to_bytes(ks, app_cursor) {
+        let modified = self.keys_disambiguated();
+        if let Some(bytes) = keys::key_to_bytes_with(ks, app_cursor, modified) {
             // The interrupt always reaches the shell, the closing press too.
             let outcome = if interrupt {
                 self.press_interrupt(event.is_held, cx)
