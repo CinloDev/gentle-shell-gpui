@@ -17,7 +17,7 @@ pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
-use link_menu::{Choice, Menu, MenuEvent, System, choices, labels};
+use link_menu::{Choice, Menu, MenuEvent, System, choices, labels, web_labels};
 use links::{Links, ask, repository_root_of};
 use paste::{
     ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
@@ -1833,6 +1833,10 @@ impl TerminalView {
                 cx.emit(TerminalEvent::OpenPath { path, line })
             }
             links::Target::System(_) => {}
+            // PR #1310, round 5 (S5): a web link in the browser, an `http` or
+            // `https` address only; another scheme opens nothing.
+            links::Target::Web(url) if links::opens_in_browser(&url) => cx.open_url(&url),
+            links::Target::Web(_) => {}
             links::Target::Reveal(path) => cx.reveal_path(&path),
             // S7, an ordinary link: the viewer reads the file on the UI
             // thread, so it too is given a regular file or a folder only.
@@ -1884,20 +1888,30 @@ impl TerminalView {
         };
         // What the entries open, as the link was when its menu opened.
         let (path, line, dir, system) = (span.path, span.line, span.dir, span.system);
+        let web = span.web.is_some();
         let system_name = System::here();
         let menu = cx.new(|cx| {
-            let entries = choices(dir)
-                .iter()
-                .copied()
-                .zip(labels(dir, system_name, cx))
-                // S16 (PR #1310): no entry hands the path to the system's
-                // opener unless the disk said it may have it. PR #1310,
-                // round 3: the menu asks the disk for nothing: the answer
-                // the scan's batch read builds it, and a choice made is
-                // checked again then (`choose_link`).
-                .filter(|(choice, _)| *choice != Choice::System || system)
-                .map(|(choice, label)| (choice, SharedString::from(label)))
-                .collect();
+            // PR #1310, round 5 (S3): the menu of a web link has one entry.
+            let entries = if web {
+                [Choice::OpenLink]
+                    .into_iter()
+                    .zip(web_labels(system_name, cx))
+                    .map(|(choice, label)| (choice, SharedString::from(label)))
+                    .collect()
+            } else {
+                choices(dir)
+                    .iter()
+                    .copied()
+                    .zip(labels(dir, system_name, cx))
+                    // S16 (PR #1310): no entry hands the path to the system's
+                    // opener unless the disk said it may have it. PR #1310,
+                    // round 3: the menu asks the disk for nothing: the answer
+                    // the scan's batch read builds it, and a choice made is
+                    // checked again then (`choose_link`).
+                    .filter(|(choice, _)| *choice != Choice::System || system)
+                    .map(|(choice, label)| (choice, SharedString::from(label)))
+                    .collect()
+            };
             Menu::new(entries, cx)
         });
         // S18 (PR #1310): the control that held the keyboard before the menu
@@ -1907,12 +1921,13 @@ impl TerminalView {
             menu.focus_handle(cx).focus(window, cx);
             previous = before;
         }
+        let chosen = target.clone();
         let events = cx.subscribe_in(
             &menu,
             window,
             move |this, _, event: &MenuEvent, window, cx| match event {
                 MenuEvent::Choose(choice) => {
-                    this.choose_link(*choice, &path, line, cx);
+                    this.choose_link(*choice, &chosen, &path, line, cx);
                     this.close_link_menu(window, cx);
                 }
                 MenuEvent::Dismiss => this.close_link_menu(window, cx),
@@ -1938,7 +1953,22 @@ impl TerminalView {
 
     /// S12: a chosen entry: the file in the app's viewer at its line, the
     /// path in the system's own opener, or in the file manager, selected.
-    fn choose_link(&self, choice: Choice, path: &Path, line: Option<u32>, cx: &mut Context<Self>) {
+    /// PR #1310, round 5 (S5): the entry of a web link opens it in the
+    /// browser, an `http` or `https` address only.
+    fn choose_link(
+        &self,
+        choice: Choice,
+        target: &links::Target,
+        path: &Path,
+        line: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Choice::OpenLink, links::Target::Web(url)) = (choice, target) {
+            if links::opens_in_browser(url) {
+                cx.open_url(url);
+            }
+            return;
+        }
         match choice {
             Choice::Viewer if links::regular_or_dir(path) => cx.emit(TerminalEvent::OpenPath {
                 path: path.to_path_buf(),
@@ -1958,6 +1988,8 @@ impl TerminalView {
             // its menu had no entry for it.
             Choice::System => {}
             Choice::Reveal => cx.reveal_path(path),
+            // Handled above: a web link's entry.
+            Choice::OpenLink => {}
         }
     }
 
@@ -2510,7 +2542,13 @@ fn build_frame(
     let concealed =
         |row: usize, col: usize| row_styles[row][col].flags.contains(StyleFlags::HIDDEN);
     let mut link_of = HashMap::new();
-    for (link, span) in paths.links.get(&rows).iter().enumerate() {
+    let uri_of = |id: u16| {
+        extras
+            .get(&id)
+            .and_then(|extras| extras.hyperlink.as_ref())
+            .map(|hyperlink| hyperlink.uri().to_string())
+    };
+    for (link, span) in paths.links.get(&rows, uri_of).iter().enumerate() {
         for &(row, col, count) in &span.parts {
             // Each run of shown cells of the link's run, `from` to `column`.
             let mut from = None;
@@ -7699,6 +7737,177 @@ bind '"\C-v": "handed\n"'
         assert!(reports(&rx).is_empty(), "the click was not the program's");
         assert_eq!(selection(&view, &cx), (None, false), "nor a selection");
         assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The labels of the open link menu's entries, as the pane built them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn open_link_menu_labels(
+        view: &Entity<super::TerminalView>,
+        cx: &VisualTestContext,
+    ) -> Vec<String> {
+        view.read_with(cx, |view, cx| {
+            view.link_menu.as_ref().map_or_else(Vec::new, |open| {
+                open.menu
+                    .read(cx)
+                    .labels()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            })
+        })
+    }
+
+    /// PR #1310, round 5 (S2, S3, S5): a bare web address on the row is a
+    /// web link: under the pointer it shows a menu of one entry, "Open
+    /// link", and a plain click opens the address through the app's URL
+    /// opener, telling the host nothing and the program nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_web_address_shows_a_menu_of_open_link_and_a_click_opens_it(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let url = "https://e.com/a";
+        program_wrote(&view, &mut cx, format!("\r\nsee {url} now").as_bytes());
+        in_folder(&view, &mut cx, &dir);
+        view.read_with(&cx, |view, _| {
+            let links = view.links.borrow();
+            let web = (0..8).find_map(|link| {
+                links
+                    .span(link)
+                    .filter(|span| span.target() == super::links::Target::Web(url.to_string()))
+                    .map(|span| (link, span))
+            });
+            let (_, span) = web.expect("the address is a web link");
+            assert_eq!(span.parts, [(1, 4, url.chars().count())], "on its cells");
+        });
+        let at = cell_point(&view, &cx, 1, 4 + url.len() / 2);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            open_link_menu_labels(&view, &cx),
+            ["Open link"],
+            "the web link's menu has one entry"
+        );
+        assert!(
+            cx.debug_bounds("terminal-link-menu").is_some(),
+            "it is drawn"
+        );
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(url),
+            "the click opened the address in the browser"
+        );
+        assert!(events.borrow().is_empty(), "the host was told nothing");
+        assert!(reports(&rx).is_empty(), "the click was not the program's");
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// PR #1310, round 5 (S2, S5): a program's OSC 8 hyperlink is a web
+    /// link on its cells, to its URI, whichever the scheme; a changed URI on
+    /// the same text is other rows, so its links are read again; and its
+    /// menu's entry opens it in the browser for `https` only, opening
+    /// nothing for another scheme.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn an_osc_8_link_opens_in_the_browser_for_http_schemes_only(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let linked = |uri: &str, word: &str, row: usize| {
+            format!("\x1b[{row};1H\x1b]8;;{uri}\x07{word}\x1b]8;;\x07 ")
+        };
+        let web_link = |view: &Entity<super::TerminalView>, cx: &VisualTestContext, uri: &str| {
+            view.read_with(cx, |view, _| {
+                let links = view.links.borrow();
+                (0..8).find_map(|link| {
+                    links
+                        .span(link)
+                        .filter(|span| span.target() == super::links::Target::Web(uri.to_string()))
+                        .map(|span| (link, span))
+                })
+            })
+        };
+        let rows_key = |view: &Entity<super::TerminalView>, cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                super::card::spans_key(&view.term.lock().visible_rows(), &[])
+            })
+        };
+        let click = |cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>| {
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // Another scheme: a link with its menu, whose entry opens nothing.
+        program_wrote(
+            &view,
+            &mut cx,
+            linked("ftp://e.com/f", "word", 2).as_bytes(),
+        );
+        in_folder(&view, &mut cx, &dir);
+        let (_, span) = web_link(&view, &cx, "ftp://e.com/f").expect("a link of any scheme");
+        assert_eq!(span.parts, [(1, 0, 4)], "on the word's cells alone");
+        let at = cell_point(&view, &cx, 1, 1);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            open_link_menu_labels(&view, &cx),
+            ["Open link"],
+            "its menu has the entry too"
+        );
+        click(&mut cx, at);
+        assert_eq!(cx.opened_url(), None, "another scheme opens nothing");
+        assert!(events.borrow().is_empty(), "and tells the host nothing");
+        assert!(reports(&rx).is_empty(), "and the program nothing");
+
+        program_wrote(
+            &view,
+            &mut cx,
+            linked("https://e.com/a", "text", 3).as_bytes(),
+        );
+        in_folder(&view, &mut cx, &dir);
+        let before = rows_key(&view, &cx);
+        let (link, span) = web_link(&view, &cx, "https://e.com/a").expect("the URI's link");
+        assert_eq!(span.parts, [(2, 0, 4)]);
+        cx.simulate_mouse_move(cell_point(&view, &cx, 2, 2), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&cx, |view, _| view.link_menu.as_ref().map(|open| open.link)),
+            Some(link),
+            "the menu is for the OSC 8 link"
+        );
+        let again = cell_point(&view, &cx, 2, 2);
+        click(&mut cx, again);
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://e.com/a"),
+            "the click opened the URI in the browser"
+        );
+
+        // The same text under another URI is other rows.
+        program_wrote(
+            &view,
+            &mut cx,
+            linked("https://e.com/b", "text", 3).as_bytes(),
+        );
+        assert_ne!(
+            rows_key(&view, &cx),
+            before,
+            "a changed hyperlink on identical text is a rescan"
+        );
+        assert!(
+            web_link(&view, &cx, "https://e.com/b").is_none(),
+            "not read again until a frame"
+        );
+        in_folder(&view, &mut cx, &dir);
+        assert!(
+            web_link(&view, &cx, "https://e.com/b").is_some(),
+            "read again by the frame"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

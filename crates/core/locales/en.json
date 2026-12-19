@@ -2653,6 +2653,7 @@
   "terminal.relay.ending": "Ending terminal…",
   "terminal.link_menu.open": "Open file",
   "terminal.link_menu.open_with": "Open with default app",
+  "terminal.link_menu.open_link": "Open link",
   "terminal.relay.detached": "Detached",
   "terminal.relay.paste_image_skipped": "Cannot paste local images into a remote terminal",
   "terminal.relay.drop_paths_skipped": "Cannot drop local files into a remote terminal",

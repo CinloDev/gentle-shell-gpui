@@ -71,6 +71,10 @@ pub(super) fn spans_key(rows: &[Row<Square>], paths: &[PastedImage]) -> u64 {
             square.c().hash(&mut hash);
             std::mem::discriminant(&square.wide()).hash(&mut hash);
             square.wrapline().hash(&mut hash);
+            // PR #1310, round 5: a changed OSC 8 hyperlink on the same text
+            // reads as other rows, so its links are looked for again.
+            square.has_hyperlink().hash(&mut hash);
+            square.extras_id_checked().hash(&mut hash);
         }
     }
     for path in paths {
@@ -97,6 +101,9 @@ pub(super) struct PathPaint {
 pub(super) struct LogicalLine {
     pub(super) text: Vec<char>,
     pub(super) cells: Vec<(usize, usize, usize)>,
+    /// PR #1310, round 5: the hyperlink (an OSC 8 link's `extras` id) each
+    /// character's cell carries, or `None`.
+    pub(super) hyperlinks: Vec<Option<u16>>,
 }
 
 /// S5: a joined line is read for links up to this many rows and this many
@@ -122,6 +129,7 @@ fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine>
     while first < rows.len() {
         let mut text = Vec::new();
         let mut cells = Vec::new();
+        let mut hyperlinks = Vec::new();
         let mut last = first;
         let mut over = false;
         loop {
@@ -138,6 +146,7 @@ fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine>
                 };
                 text.push(if c.is_control() { ' ' } else { c });
                 cells.push((last, col, width));
+                hyperlinks.push(square.has_hyperlink().then(|| square.extras_id()).flatten());
             }
             let mut wrapped = rows[last]
                 .inner
@@ -164,7 +173,11 @@ fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine>
             }
         }
         if !over {
-            lines.push(LogicalLine { text, cells });
+            lines.push(LogicalLine {
+                text,
+                cells,
+                hyperlinks,
+            });
         }
         first = last;
     }

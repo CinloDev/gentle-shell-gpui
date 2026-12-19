@@ -240,6 +240,10 @@ pub(super) struct LinkSpan {
     /// as the disk said it when the link was read: the menu is built from
     /// it, and a choice is checked again when made.
     pub(super) system: bool,
+    /// PR #1310, round 5 (S2, S5): a web address, for a link the text or a
+    /// program's OSC 8 link names: then `path` is empty and the disk was
+    /// not asked.
+    pub(super) web: Option<String>,
     /// A run per row, `(row, first column, cells)`: across a soft wrap too.
     pub(super) parts: Vec<(usize, usize, usize)>,
 }
@@ -253,12 +257,18 @@ pub(super) enum Target {
     Reveal(PathBuf),
     /// A file, in the app's viewer, at its line.
     Viewer { path: PathBuf, line: Option<u32> },
+    /// PR #1310, round 5: a web address, in the browser when its scheme is
+    /// `http` or `https`.
+    Web(String),
 }
 
 impl LinkSpan {
     /// S6: a web page in the browser, a folder in the file manager, any
     /// other file in the viewer.
     pub(super) fn target(&self) -> Target {
+        if let Some(url) = &self.web {
+            return Target::Web(url.clone());
+        }
         if self.dir {
             Target::Reveal(self.path.clone())
         } else if is_web_page(&self.path) {
@@ -370,12 +380,19 @@ impl Links {
 
     /// The links of `rows`: looked for again when the rows or the folders
     /// change, or since a batch of the disk's answers was stored.
-    pub(super) fn get(&mut self, rows: &[Row<Square>]) -> &[LinkSpan] {
+    pub(super) fn get(
+        &mut self,
+        rows: &[Row<Square>],
+        uri_of: impl Fn(u16) -> Option<String>,
+    ) -> &[LinkSpan] {
         let key = spans_key(rows, &[]);
+        let lines = link_lines(rows);
         if self.outdated(key, Instant::now()) {
-            self.scan(&link_lines(rows), Instant::now());
+            self.scan(&lines, Instant::now());
             self.key = Some(key);
         }
+        // PR #1310, round 5: the program's OSC 8 links ask the disk nothing.
+        self.spans.extend(hyperlink_spans(&lines, &|id| uri_of(id)));
         &self.spans
     }
 
@@ -410,17 +427,13 @@ impl Links {
             self.seen.clear();
         }
         self.asked_in = self.folders.clone();
-        self.spans = if self.folders.is_empty() {
-            Vec::new()
-        } else {
-            spans(
-                lines,
-                &self.folders,
-                self.root.as_ref(),
-                dirs::home_dir().as_deref(),
-                self.seen.at(now),
-            )
-        };
+        self.spans = spans(
+            lines,
+            &self.folders,
+            self.root.as_ref(),
+            dirs::home_dir().as_deref(),
+            self.seen.at(now),
+        );
         self.rescan_at = self.seen.next_expiry();
         &self.spans
     }
@@ -502,6 +515,9 @@ pub(super) struct Readings {
     /// A git diff's `a/` and `i/` paths, read against the repository's
     /// root (P3).
     pub(super) repo_root: Vec<(usize, usize)>,
+    /// PR #1310, round 5 (S2, S5): the web addresses, `http://` and
+    /// `https://`, of a Markdown destination or bare in the text.
+    pub(super) web: Vec<(usize, usize)>,
 }
 
 impl Readings {
@@ -524,7 +540,19 @@ pub(super) fn cut(text: &[char]) -> Readings {
     // S10 (Orca's `terminal-markdown-file-links.ts`): a Markdown link is
     // read first, and its label and brackets are blanked for every other
     // reading, so a path-like label names nothing.
-    let (mut marked, blanked) = markdown(text);
+    let (mut marked, mut blanked) = markdown(text);
+    // PR #1310, round 5 (S2, S5): a bare web address is read before the
+    // paths, and its characters are blanked for them: what only trails it
+    // in prose is left off, as a `file:` URI's. Only `http` and `https`.
+    let whole: String = text.iter().collect();
+    let mut web = Vec::new();
+    for found in WEB_ADDRESS.find_iter(&whole) {
+        let from = whole[..found.start()].chars().count();
+        let token = trimmed_uri(found.as_str());
+        let to = from + token.chars().count();
+        web.push((from, to));
+        blanked[from..to].fill(' ');
+    }
     let text: &[char] = blanked.as_slice();
     let string: String = text.iter().collect();
     // S10 (Orca's `terminal-file-uri-link.ts`): a `file:` URI is a reading
@@ -692,6 +720,7 @@ pub(super) fn cut(text: &[char]) -> Readings {
             .iter()
             .chain(&readings.repo_root)
             .chain(&marked)
+            .chain(&web)
             .any(|&(a, b)| a < to && from < b);
         if bare && !inside {
             readings.paths.push((from, to));
@@ -707,6 +736,7 @@ pub(super) fn cut(text: &[char]) -> Readings {
         let at = readings.paths.partition_point(|other| other.0 < range.0);
         readings.paths.insert(at, range);
     }
+    readings.web = web;
     readings
 }
 
@@ -834,6 +864,10 @@ const KNOWN: [&str; 19] = [
 /// slashes, then no whitespace, quote, bracket or bar.
 static FILE_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bfile://?[^\s"`<>|]{1,2049}"#).unwrap());
+/// PR #1310, round 5: a bare web address as a token, on the `file:` URI's
+/// characters: `http://` or `https://`, not glued to a word before.
+static WEB_ADDRESS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bhttps?://[^\s"`<>|]{1,2049}"#).unwrap());
 /// S10 (Orca's `LINE_HASH_FRAGMENT_SOURCE`): `L12`, `L12C5`, `L12-L30`,
 /// `L12-30`.
 const LINE_HASH: &str = r"[Ll](\d+)(?:[Cc](\d+))?(?:-[Ll]?\d+(?:[Cc]\d+)?)?";
@@ -1231,6 +1265,50 @@ pub(super) fn repository_root_of(folders: &[PathBuf]) -> Option<PathBuf> {
     folders.iter().find_map(|folder| repository_root(folder))
 }
 
+/// PR #1310, round 5 (S5): whether a web link opens by itself: only an
+/// `http` or `https` address (as written, in any case), and one with no
+/// control character in it. Any other scheme a program's OSC 8 link names
+/// opens nothing: the opener step decides, not the program.
+pub(super) fn opens_in_browser(url: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    }) && !url.chars().any(char::is_control)
+}
+
+/// PR #1310, round 5 (S2, S5): the links the program's OSC 8 hyperlinks
+/// name in `lines`: one web link per run of cells under the same hyperlink
+/// (its `extras` id), to the URI `uri_of` gives it, on the run's cells
+/// across a soft wrap; a run whose URI is unknown is none.
+pub(super) fn hyperlink_spans(
+    lines: &[LogicalLine],
+    uri_of: &dyn Fn(u16) -> Option<String>,
+) -> Vec<LinkSpan> {
+    let mut spans = Vec::new();
+    for line in lines {
+        // Each run of cells under one hyperlink, and the cells before it.
+        let mut run: Option<(u16, usize, usize)> = None;
+        let close = |run: Option<(u16, usize, usize)>, spans: &mut Vec<LinkSpan>| {
+            if let Some((id, from, to)) = run
+                && let Some(uri) = uri_of(id)
+            {
+                spans.push(web_link(&uri, &line.cells[from..to]));
+            }
+        };
+        for (at, id) in line.hyperlinks.iter().enumerate() {
+            match (run, *id) {
+                (Some((open, from, _)), Some(id)) if open == id => run = Some((id, from, at + 1)),
+                (open, _) => {
+                    close(open, &mut spans);
+                    run = id.map(|id| (id, at, at + 1));
+                }
+            }
+        }
+        close(run, &mut spans);
+    }
+    spans
+}
+
 /// The links of `lines` under `folders`, and under the repository's `root`
 /// for the readings of a diff's header: each reading the disk says names
 /// something, with the cells it is drawn on. `seen` is the disk's answers
@@ -1244,6 +1322,9 @@ pub(super) fn spans(
     seen: &mut Seen,
 ) -> Vec<LinkSpan> {
     let mut spans = Vec::new();
+    // PR #1310, round 5: without a folder the disk says nothing: only the
+    // web addresses are links.
+    let disk = !folders.is_empty();
     // Each line is read once: its links as written are its own links, and
     // its readings feed the row joins.
     let readings: Vec<Readings> = lines.iter().map(|line| cut(&line.text)).collect();
@@ -1253,7 +1334,9 @@ pub(super) fn spans(
         let mut made = Vec::new();
         let mut read_in = |folders: &[PathBuf], against: Option<&Path>, reading, guess| {
             let at = spans.len();
-            link(&mut spans, line, reading, folders, against, home, seen);
+            if disk {
+                link(&mut spans, line, reading, folders, against, home, seen);
+            }
             if spans.len() > at {
                 made.push((reading, guess));
             }
@@ -1274,6 +1357,12 @@ pub(super) fn spans(
             }
         }
         yield_to_whole(&mut spans, before, &made);
+        // PR #1310, round 5 (S5): a web address is a link as written, on its
+        // cells: the disk is not asked.
+        for &(from, to) in &readings.web {
+            let url: String = line.text[from..to].iter().collect();
+            spans.push(web_link(&url, &line.cells[from..to]));
+        }
     }
     // S5: a TUI wraps a line itself, so the row carries no wrap flag, and
     // other text (a label) may sit to the right of where it wrapped. A
@@ -1284,7 +1373,10 @@ pub(super) fn spans(
     let heads = heads(lines, &readings);
     let joined_from = spans.len();
     for (at, line) in lines.iter().enumerate() {
-        let Some((next, head)) = lines.get(at + 1).zip(heads.get(at + 1).cloned().flatten()) else {
+        let Some((next, head)) = disk
+            .then(|| lines.get(at + 1).zip(heads.get(at + 1).cloned().flatten()))
+            .flatten()
+        else {
             continue;
         };
         if !follows(next, line) {
@@ -1323,6 +1415,7 @@ pub(super) fn spans(
                 cells.extend_from_slice(&lines[index].cells[from..to]);
             }
             spans.push(LinkSpan {
+                web: None,
                 path,
                 line: number,
                 dir,
@@ -1379,6 +1472,18 @@ fn yield_to_whole(spans: &mut Vec<LinkSpan>, from: usize, made: &[((usize, usize
     spans.extend(kept);
 }
 
+/// PR #1310, round 5: a web link to `url` on `cells`.
+fn web_link(url: &str, cells: &[(usize, usize, usize)]) -> LinkSpan {
+    LinkSpan {
+        path: PathBuf::new(),
+        line: None,
+        dir: false,
+        system: false,
+        web: Some(url.to_string()),
+        parts: runs(cells),
+    }
+}
+
 /// A candidate, the line's `reading` `(from, to)`, as a link when the disk
 /// says it exists in one of `folders`. The disk's answers are kept by the
 /// candidate's key; one read under `against` (the repository's root) has
@@ -1430,6 +1535,7 @@ fn link(
     // S9: a line a tool prints before the path (httpd, gfortran, Octave).
     let number = number.or_else(|| line_before(&line.text[..from]));
     spans.push(LinkSpan {
+        web: None,
         path,
         line: number,
         dir,
@@ -1809,6 +1915,7 @@ mod tests {
         LogicalLine {
             text: text.chars().collect(),
             cells: text.chars().enumerate().map(|(i, _)| (0, i, 1)).collect(),
+            hyperlinks: vec![None; text.chars().count()],
         }
     }
 
@@ -1935,6 +2042,138 @@ mod tests {
         assert_eq!(shown("psql:/a.sql:12"), Vec::<String>::new());
         assert_eq!(shown("https://x/y.rs"), Vec::<String>::new());
         assert_eq!(shown("see (src/a.rs),"), ["src/a.rs"]);
+        // PR #1310, round 5: `https://` names a web link (the test below).
+        assert_eq!(
+            web_shown("https://x/y.rs"),
+            ["https://x/y.rs"],
+            "the URL is a web link"
+        );
+        assert!(
+            found("https://x/y.rs", &folder("web-nofolder", &[]))
+                .iter()
+                .all(|span| span.web.is_some()),
+            "and names no file"
+        );
+    }
+
+    /// What a line's readings name as web addresses.
+    fn web_shown(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        cut(&chars)
+            .web
+            .iter()
+            .map(|&(s, e)| chars[s..e].iter().collect())
+            .collect()
+    }
+
+    /// PR #1310, round 5 (S1, S2, S5): a bare web address is one web link
+    /// on its cells, and no file path; what only trails it in prose is
+    /// trimmed; a Markdown destination is one; other schemes are none; and
+    /// the disk is asked nothing for one, with no folder too.
+    #[test]
+    fn a_bare_web_address_is_one_web_link_and_no_path() {
+        let dir = folder("web", &["x/y.rs"]);
+        let links = |text: &str| found(text, &dir);
+        let one = |spans: &[LinkSpan]| {
+            assert_eq!(spans.len(), 1, "{spans:?}");
+            assert!(spans[0].web.is_some(), "{spans:?}");
+            assert!(spans[0].path.as_os_str().is_empty(), "no path");
+        };
+        let row = "https does not work: for example with this:  https://github.com/Gentleman-Programming/gentle-shell-gpui/pull/1310#pullrequestreview-6416374866";
+        let url = "https://github.com/Gentleman-Programming/gentle-shell-gpui/pull/1310#pullrequestreview-6416374866";
+        let spans = links(row);
+        one(&spans);
+        assert_eq!(spans[0].target(), Target::Web(url.to_string()));
+        assert_eq!(
+            spans[0].parts,
+            [(0, row.find(url).unwrap(), url.chars().count())]
+        );
+        for (text, kept) in [
+            (format!("{url}."), url),
+            (format!("{url})"), url),
+            ("see (https://x/y.rs)., now".to_string(), "https://x/y.rs"),
+            ("[a](https://x/y)".to_string(), "https://x/y"),
+        ] {
+            let spans = links(&text);
+            one(&spans);
+            assert_eq!(spans[0].target(), Target::Web(kept.to_string()), "{text}");
+        }
+        assert!(links("ftp://x/y").is_empty(), "another scheme is no link");
+        assert!(links("xhttps://x/y").is_empty(), "a word glued before");
+        // The disk is asked nothing: no answer, no batch, with a folder and without.
+        let mut seen = Seen::default();
+        let asked = super::spans(
+            &[line(&format!("{url} x/y.rs"))],
+            std::slice::from_ref(&dir),
+            None,
+            None,
+            &mut seen,
+        );
+        assert_eq!(
+            asked.len(),
+            1,
+            "the web link alone: the path waits for the disk"
+        );
+        assert_eq!(seen.batch(), ["x/y.rs"], "only the path is a candidate");
+        assert!(!seen.answers.contains_key(url));
+        let none = PathBuf::new();
+        let spans = found(&format!("{url} x/y.rs"), &none);
+        assert_eq!(spans.len(), 1, "with no folder, the web link alone");
+        one(&spans);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// PR #1310, round 5 (S2, S5): a run of cells under one OSC 8 hyperlink
+    /// is one web link to its URI, across a soft wrap; the span closes where
+    /// the hyperlink ends.
+    #[test]
+    fn a_hyperlink_run_is_one_web_link() {
+        let marked = |text: &str, wrapped_after: Option<usize>, hyperlinks: &[Option<u16>]| {
+            let mut col = 0;
+            let cells = text
+                .chars()
+                .enumerate()
+                .map(|(at, _)| {
+                    if Some(at) == wrapped_after {
+                        col = 0;
+                    }
+                    let cell = (
+                        usize::from(wrapped_after.is_some_and(|after| at >= after)),
+                        col,
+                        1,
+                    );
+                    col += 1;
+                    cell
+                })
+                .collect();
+            LogicalLine {
+                text: text.chars().collect(),
+                cells,
+                hyperlinks: hyperlinks.to_vec(),
+            }
+        };
+        let uri_of = |id: u16| (id == 1).then(|| "https://e.com/a".to_string());
+        let text = "a text here";
+        let marks: Vec<Option<u16>> = text
+            .chars()
+            .enumerate()
+            .map(|(at, _)| (2..6).contains(&at).then_some(1))
+            .collect();
+        assert!(
+            hyperlink_spans(&[marked(text, None, &marks)], &|_| None).is_empty(),
+            "no URI, no link"
+        );
+        let spans = hyperlink_spans(&[marked(text, None, &marks)], &uri_of);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            spans[0].target(),
+            Target::Web("https://e.com/a".to_string())
+        );
+        assert_eq!(spans[0].parts, [(0, 2, 4)], "the marked cells alone");
+        // Across a soft wrap: row 0 up to `tex`, row 1 for `t here`.
+        let spans = hyperlink_spans(&[marked(text, Some(5), &marks)], &uri_of);
+        assert_eq!(spans.len(), 1, "one link over both rows");
+        assert_eq!(spans[0].parts, [(0, 2, 3), (1, 0, 1)]);
     }
 
     /// PR #1310, round 3: a word and a colon before a path is no URL
@@ -2117,6 +2356,7 @@ mod tests {
                 (1, 3, 1),
                 (1, 4, 1),
             ],
+            hyperlinks: vec![None; 11],
         };
         let mut seen = Seen::blocking();
         let spans = spans(&[folded], std::slice::from_ref(&dir), None, None, &mut seen);
@@ -2140,6 +2380,7 @@ mod tests {
         LogicalLine {
             text: format!("{text:<width$}", width = WIDTH).chars().collect(),
             cells: (0..WIDTH).map(|col| (index, col, 1)).collect(),
+            hyperlinks: vec![None; WIDTH],
         }
     }
 
@@ -2480,6 +2721,7 @@ mod tests {
             line,
             dir,
             system: true,
+            web: None,
             parts: Vec::new(),
         };
         assert_eq!(

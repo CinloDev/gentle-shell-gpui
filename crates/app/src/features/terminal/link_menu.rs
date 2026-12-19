@@ -48,6 +48,8 @@ pub(super) enum Choice {
     System,
     /// The path in the file manager, selected.
     Reveal,
+    /// PR #1310, round 5: a web link in the browser.
+    OpenLink,
 }
 
 impl Choice {
@@ -57,6 +59,7 @@ impl Choice {
             Self::Viewer => "terminal.link_menu.open",
             Self::System => "terminal.link_menu.open_with",
             Self::Reveal => system.reveal_key(),
+            Self::OpenLink => "terminal.link_menu.open_link",
         }
     }
 }
@@ -75,6 +78,15 @@ pub(super) fn choices(dir: bool) -> &'static [Choice] {
 /// for `system`.
 pub(super) fn labels(dir: bool, system: System, cx: &App) -> Vec<String> {
     choices(dir)
+        .iter()
+        .map(|choice| language::text(cx, choice.key(system)))
+        .collect()
+}
+
+/// PR #1310, round 5: the text of a web link's menu, its one entry, as
+/// the menu draws it for `system`.
+pub(super) fn web_labels(system: System, cx: &App) -> Vec<String> {
+    [Choice::OpenLink]
         .iter()
         .map(|choice| language::text(cx, choice.key(system)))
         .collect()
@@ -171,6 +183,14 @@ impl Menu {
         self.selected
             .and_then(|ix| self.entries.get(ix))
             .map(|(choice, _)| *choice)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn labels(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .map(|(_, label)| label.as_ref())
+            .collect()
     }
 
     /// The pointer entered (`hovered`) or left an entry: entering makes it
@@ -298,8 +318,24 @@ mod tests {
     use gpui_kit::Hsla;
     use gpui_kit::TestAppContext;
 
-    use super::{System, entry_background, entry_foreground, labels};
+    use super::{System, entry_background, entry_foreground, labels, web_labels};
     use crate::shared::{themes::palette, ui};
+
+    /// PR #1310, round 5 (S3, S5): a web link's menu has one entry, "Open
+    /// link", in English and in Spanish.
+    #[gpui::test]
+    fn a_web_links_menu_has_the_open_link_entry_alone(cx: &mut TestAppContext) {
+        let english = cx.update(|cx| {
+            crate::shared::language::use_for_test("en", cx);
+            web_labels(System::here(), cx)
+        });
+        assert_eq!(english, ["Open link"]);
+        let spanish = cx.update(|cx| {
+            crate::shared::language::use_for_test("es", cx);
+            web_labels(System::here(), cx)
+        });
+        assert_eq!(spanish, ["Abrir enlace"]);
+    }
 
     /// S13: the current entry is drawn in the brand rose with the palette's
     /// text over it; the other entries leave the menu's surface as it is.
