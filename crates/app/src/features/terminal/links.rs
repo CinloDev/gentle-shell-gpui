@@ -17,9 +17,12 @@ use rio_vt::crosswords::square::Square;
 use super::card::{LogicalLine, link_lines, runs, spans_key};
 
 /// S11 (orca-hyperlinks T8; Orca's `terminal-path-exists-cache.ts`): how
-/// long a miss stands. A hit never expires; a file made after a miss is a
-/// link at the first scan after this.
+/// long a miss stands: a file made after a miss is a link at the first scan
+/// after this.
 const MISS_TTL: Duration = Duration::from_secs(10);
+/// PR #1310, round 4: how long a hit stands: a file gone since the scan
+/// stops being a link at the first scan after this.
+const HIT_TTL: Duration = Duration::from_secs(60);
 /// S11: the answers kept at most, as Orca's cache keeps them: over it, the
 /// least recently read or written goes first.
 const MAX_SEEN: usize = 1024;
@@ -32,24 +35,30 @@ const MAX_JOINED_ROWS: usize = 4;
 /// a folder, and whether the system's opener may have it ([`opens`]).
 type Found = (PathBuf, Option<u32>, bool, bool);
 
-/// The disk's answer about a candidate, and when a miss was asked: a hit
-/// never expires, so it has no time.
+/// The disk's answer about a candidate, and when it was asked: how long
+/// it stands is its own, a hit's longer than a miss's.
 #[derive(Clone, Debug)]
 struct Answer {
     found: Option<Found>,
-    asked: Option<Instant>,
+    asked: Instant,
     /// The last read or write that touched it: at the cap, the least goes.
     touched: u64,
 }
 
 impl Answer {
-    /// Whether the answer stands at `now` (S11): a hit always, a miss for
-    /// `MISS_TTL` after it was asked.
+    /// Whether the answer stands at `now` (S11): a hit for `HIT_TTL`,
+    /// a miss for `MISS_TTL`, after it was asked.
     fn stands(&self, now: Instant) -> bool {
-        self.found.is_some()
-            || self
-                .asked
-                .is_some_and(|at| now.saturating_duration_since(at) < MISS_TTL)
+        now.saturating_duration_since(self.asked) < self.ttl()
+    }
+
+    /// How long the answer stands after it was asked.
+    fn ttl(&self) -> Duration {
+        if self.found.is_some() {
+            HIT_TTL
+        } else {
+            MISS_TTL
+        }
     }
 }
 
@@ -136,7 +145,7 @@ impl Seen {
             self.scan.insert(key);
             return found;
         }
-        // An answer that no longer stands is no answer: a miss whose time
+        // An answer that no longer stands is no answer: one whose time
         // is up is asked again, and until then stands for no expiry.
         self.answers.remove(&key);
         if self.blocking {
@@ -164,17 +173,16 @@ impl Seen {
         batch
     }
 
-    /// When the earliest miss the last scan reads stops standing (S2; S1
-    /// of PR #1310, round 2: a miss it does not read, scrolled out of
-    /// view, sets no deadline), or `None` without one: the next frame
-    /// after it reads the rows again.
+    /// When the earliest answer the last scan reads stops standing (S2; S1
+    /// of PR #1310, round 2: one it does not read, scrolled out of view,
+    /// sets no deadline), or `None` without one: the next frame after it
+    /// reads the rows again.
     fn next_expiry(&self) -> Option<Instant> {
         self.answers
             .iter()
             .filter(|(key, _)| self.scan.contains(*key))
-            .filter_map(|(_, answer)| answer.asked)
+            .map(|(_, answer)| answer.asked + answer.ttl())
             .min()
-            .map(|at| at + MISS_TTL)
     }
 
     /// The answers of a batch, asked at `now`: each under its candidate.
@@ -198,12 +206,11 @@ impl Seen {
     /// least recently touched goes out (S11, Orca's LRU).
     fn keep_at(&mut self, key: String, found: Option<Found>, now: Instant) {
         self.touched += 1;
-        let asked = found.is_none().then_some(now);
         self.answers.insert(
             key,
             Answer {
                 found,
-                asked,
+                asked: now,
                 touched: self.touched,
             },
         );
@@ -290,6 +297,12 @@ fn opens(meta: &std::fs::Metadata, path: &Path) -> bool {
 /// root (`\\host\share\x`, `//host/share/x`), as written. A scan asks the
 /// disk of no such path: reaching a network host, which may ask for an
 /// authentication, takes a click.
+///
+/// Scope (round 4): the guard is lexical, on the path as printed. A path
+/// that looks local and reaches a network share through a symlink, a
+/// mount or a mapped drive is not told apart here, and a working folder
+/// under a UNC root turns none of its relative candidates into links,
+/// since each is resolved under it and so written under the root too.
 fn on_network(path: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
     bytes.first().is_some_and(|b| matches!(b, b'\\' | b'/'))
@@ -1198,8 +1211,13 @@ fn is_web_page(path: &Path) -> bool {
 
 /// S6: the repository root of `folder`: the topmost of its folders that
 /// holds a `.git` entry, or none outside a repository. Found by the entry
-/// alone: git never runs at link time.
+/// alone: git never runs at link time. A folder under a UNC root has
+/// none: its `.git` entries are network paths, a scan asks for none (S7,
+/// PR #1310, round 4).
 pub(super) fn repository_root(folder: &Path) -> Option<PathBuf> {
+    if on_network(folder) {
+        return None;
+    }
     folder
         .ancestors()
         .filter(|dir| dir.join(".git").exists())
@@ -2631,6 +2649,15 @@ mod tests {
         std::fs::remove_dir_all(&plain).unwrap();
     }
 
+    /// S7 (PR #1310, round 4): the repository root of a folder written
+    /// under a UNC root is none: its `.git` entries are network paths,
+    /// which a scan asks the disk for none of.
+    #[test]
+    fn the_repository_root_of_a_network_folder_is_sought_nowhere() {
+        assert_eq!(repository_root(Path::new(r"\\host\share\repo\src")), None);
+        assert_eq!(repository_root(Path::new("//host/share/repo/src")), None);
+    }
+
     /// S6: the repository root of a folder is found by the `.git` entry, the
     /// topmost one: a subfolder's root is the repository's, and a repository
     /// inside another yields the outer one.
@@ -3531,12 +3558,13 @@ mod tests {
     }
 
     /// S11 (orca-hyperlinks T8; Orca's `terminal-path-exists-cache.ts`):
-    /// the disk's answers on an injected clock. A hit never expires: it is
-    /// a link past the TTL, though its file is gone. A miss is asked again
-    /// once the TTL is up, and not before: a file made after a miss is a
-    /// link at the first scan after it. A new folder set clears the answers.
+    /// the disk's answers on an injected clock. A hit stands for `HIT_TTL`
+    /// (PR #1310, round 4: a file gone since the scan stops being a link)
+    /// and a miss for `MISS_TTL`, each asked again once its time is up, and
+    /// not before: a file made after a miss is a link at the first scan
+    /// after it. A new folder set clears the answers.
     #[test]
-    fn a_hit_never_expires_and_a_miss_is_asked_again_after_its_ttl() {
+    fn a_hit_and_a_miss_are_asked_again_after_their_ttls() {
         let dir = folder("ttl", &["a.txt"]);
         let start = Instant::now();
         let after = |secs: u64| start + Duration::from_secs(secs);
@@ -3559,7 +3587,17 @@ mod tests {
         assert_eq!(
             paths(&mut links, after(10)),
             [dir.join("a.txt"), dir.join("b.txt")],
-            "the miss is asked again; the hit is not"
+            "the miss is asked again; the hit stands past a miss's TTL"
+        );
+        assert_eq!(
+            paths(&mut links, after(59)),
+            [dir.join("a.txt"), dir.join("b.txt")],
+            "before its TTL a hit stands, though its file is gone"
+        );
+        assert_eq!(
+            paths(&mut links, after(60)),
+            [dir.join("b.txt")],
+            "the hit is asked again once its TTL is up, and is no link"
         );
         let other = folder("ttl-other", &[]);
         links.folders = vec![other.clone()];
@@ -4160,14 +4198,25 @@ mod tests {
             !system_opens(&dir.join("Tool.app")),
             "a folder an opener would launch"
         );
-        // A link hit never expires: a page swapped for something that is no
-        // regular file since the scan may still be clicked.
-        let swapped = dir.join("swapped.html");
+        // A hit is a link until its TTL is up: a page swapped for something
+        // that is no regular file since the scan may still be clicked.
+        // A socket's name is capped (`SUN_LEN`: 103 bytes with its NUL on
+        // macOS; Linux's is larger), and under a long temporary folder the
+        // page's own name does not fit: the socket lives one folder up, in
+        // a name of its own, so the test holds under any `TMPDIR`.
+        const SUN_LEN: usize = 104;
+        let swapped = std::env::temp_dir().join(format!("gs-sock-{}.html", std::process::id()));
         std::fs::write(&swapped, b"x").unwrap();
         assert!(system_opens(&swapped), "a page while it is one");
         std::fs::remove_file(&swapped).unwrap();
+        assert!(
+            swapped.as_os_str().len() < SUN_LEN,
+            "the socket's name fits: {}",
+            swapped.display()
+        );
         std::os::unix::net::UnixListener::bind(&swapped).unwrap();
         assert!(!system_opens(&swapped), "a socket that kept a page's name");
+        std::fs::remove_file(&swapped).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

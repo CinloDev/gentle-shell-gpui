@@ -80,9 +80,17 @@ pub(super) fn labels(dir: bool, system: System, cx: &App) -> Vec<String> {
         .collect()
 }
 
-/// What the menu tells the pane: an entry was chosen, or it closes.
+/// What the menu tells the pane: an entry was chosen, the pointer
+/// entered one, left the menu, or it closes.
 pub(super) enum MenuEvent {
     Choose(Choice),
+    /// PR #1310, round 4: the pointer entered an entry, the interaction
+    /// that asks for the menu's keys.
+    Entered,
+    /// PR #1310, round 4: the pointer left the menu's surface. The menu
+    /// occludes what is behind it, so its frame's own hover's end never
+    /// comes; the pane tells a leave within its reach from one without.
+    Left,
     Dismiss,
 }
 
@@ -171,6 +179,7 @@ impl Menu {
     fn on_hover(&mut self, ix: usize, hovered: &bool, window: &mut Window, cx: &mut Context<Self>) {
         if *hovered {
             self.highlight(ix, cx);
+            cx.emit(MenuEvent::Entered);
         } else if self.selected == Some(ix) && !window.last_input_was_keyboard() {
             self.selected = None;
             cx.notify();
@@ -263,6 +272,11 @@ impl Render for Menu {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
+            .on_hover(cx.listener(|_, hovered, _, cx| {
+                if !hovered {
+                    cx.emit(MenuEvent::Left);
+                }
+            }))
             .flex()
             .flex_col()
             .rounded(cx.theme().radius)
