@@ -257,7 +257,7 @@ fn copy_missing(
             } else if is_root
                 && text == PROFILES_FILE
                 && let Some((expected_dest, source_text)) =
-                    seeded_profiles_replacement(&source, &dest)
+                    seeded_profiles_replacement(&source, &dest)?
             {
                 replace_file_atomically(&source, &dest, &expected_dest, &source_text)?;
                 copied.push(dest);
@@ -321,19 +321,28 @@ fn is_empty_seeded_profiles(value: &serde_json::Value) -> bool {
     true
 }
 
-fn seeded_profiles_replacement(source: &Path, dest: &Path) -> Option<(String, String)> {
-    if !dest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-        return None;
+fn seeded_profiles_replacement(
+    source: &Path,
+    dest: &Path,
+) -> std::io::Result<Option<(String, String)>> {
+    if !dest.symlink_metadata()?.is_file() {
+        return Ok(None);
     }
-    let dest_text = std::fs::read_to_string(dest).ok()?;
-    let dest_json = serde_json::from_str::<serde_json::Value>(&dest_text).ok()?;
+    let dest_text = std::fs::read_to_string(dest)?;
+    let Ok(dest_json) = serde_json::from_str::<serde_json::Value>(&dest_text) else {
+        return Ok(None);
+    };
     if !is_empty_seeded_profiles(&dest_json) {
-        return None;
+        return Ok(None);
     }
-    let source_text = std::fs::read_to_string(source).ok()?;
-    let source_json = serde_json::from_str::<serde_json::Value>(&source_text).ok()?;
-    (is_valid_profiles_doc(&source_json) && !is_empty_seeded_profiles(&source_json))
-        .then_some((dest_text, source_text))
+    let source_text = std::fs::read_to_string(source)?;
+    let Ok(source_json) = serde_json::from_str::<serde_json::Value>(&source_text) else {
+        return Ok(None);
+    };
+    Ok(
+        (is_valid_profiles_doc(&source_json) && !is_empty_seeded_profiles(&source_json))
+            .then_some((dest_text, source_text)),
+    )
 }
 
 fn replace_file_atomically(
