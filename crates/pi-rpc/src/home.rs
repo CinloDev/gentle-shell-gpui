@@ -258,8 +258,8 @@ fn copy_missing(
                 && text == PROFILES_FILE
                 && let Some((expected_dest, source_text)) =
                     seeded_profiles_replacement(&source, &dest)
-                && replace_file_atomically(&source, &dest, &expected_dest, &source_text)?
             {
+                replace_file_atomically(&source, &dest, &expected_dest, &source_text)?;
                 copied.push(dest);
             }
         }
@@ -341,7 +341,7 @@ fn replace_file_atomically(
     dest: &Path,
     expected_dest: &str,
     source_text: &str,
-) -> std::io::Result<bool> {
+) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let name = dest
@@ -364,12 +364,13 @@ fn replace_file_atomically(
         if let Ok(meta) = std::fs::metadata(source) {
             std::fs::set_permissions(&temp, meta.permissions())?;
         }
-        if std::fs::read_to_string(dest).ok().as_deref() != Some(expected_dest) {
-            let _ = std::fs::remove_file(&temp);
-            return Ok(false);
+        if std::fs::read_to_string(dest)? != expected_dest {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "profiles.json changed during adoption",
+            ));
         }
-        std::fs::rename(&temp, dest)?;
-        Ok(true)
+        std::fs::rename(&temp, dest)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
