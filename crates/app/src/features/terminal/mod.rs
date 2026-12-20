@@ -2013,6 +2013,36 @@ impl TerminalView {
                 .is_some_and(|open| open.holds(position))
         {
             self.show_link_menu(None, window, cx);
+            return;
+        }
+        if on_link {
+            // PR #1310, review round 5: back on its link the menu stays,
+            // but the keyboard goes to whoever had it before.
+            self.release_link_menu_keys(window, cx);
+        }
+    }
+
+    /// PR #1310, review round 5: the pointer leaving the menu for its link
+    /// gives the keyboard back while the menu stays open. The record of who
+    /// had it is cleared, so a menu that replaces this one takes the keyboard
+    /// from nobody.
+    fn release_link_menu_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self
+            .link_menu
+            .as_ref()
+            .is_some_and(|open| open.menu.focus_handle(cx).is_focused(window));
+        if !focused {
+            return;
+        }
+        let target = self
+            .link_menu
+            .as_ref()
+            .and_then(|open| open.previous.clone())
+            .filter(|previous| previous != &self.focus_handle)
+            .unwrap_or_else(|| self.focus_handle.clone());
+        target.focus(window, cx);
+        if let Some(open) = self.link_menu.as_mut() {
+            open.previous = None;
         }
     }
 
@@ -2020,15 +2050,10 @@ impl TerminalView {
     /// it: to the control that had it before the menu took it, when another
     /// did (S18 of PR #1310), else to the pane.
     fn close_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(open) = self.link_menu.take() else {
+        self.release_link_menu_keys(window, cx);
+        let Some(_open) = self.link_menu.take() else {
             return;
         };
-        if open.menu.focus_handle(cx).is_focused(window) {
-            open.previous
-                .filter(|previous| previous != &self.focus_handle)
-                .unwrap_or_else(|| self.focus_handle.clone())
-                .focus(window, cx);
-        }
         cx.notify();
     }
 
@@ -7616,17 +7641,28 @@ bind '"\C-v": "handed\n"'
         cx.run_until_parked();
         enter_link_menu(&mut cx);
         assert!(link_menu_focused(&view, &mut cx));
-        // Back onto the link, off the entries: the menu keeps the keyboard
-        // and no entry is highlighted before a key.
+        // Back onto the link, off the entries: the keyboard returns to the
+        // pane (PR #1310, review round 5); entering the menu again gives it
+        // the keyboard.
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
-        assert!(!rose_on(&cx), "no entry is highlighted before a key");
-        cx.simulate_keystrokes("down");
-        cx.run_until_parked();
+        assert!(
+            !link_menu_focused(&view, &mut cx),
+            "the menu gave the keyboard back"
+        );
+        enter_link_menu(&mut cx);
+        assert!(link_menu_focused(&view, &mut cx), "entering takes it again");
+        // From nothing highlighted, Down goes to the first entry.
+        if !rose_on(&cx) {
+            cx.simulate_keystrokes("down");
+            cx.run_until_parked();
+        }
         assert!(
             rose_on(&cx),
-            "the arrow's highlight is drawn in the brand rose"
+            "the first entry's highlight is drawn in the brand rose"
         );
+        // Down from the first goes through the two and wraps back to it,
+        // which Enter chooses.
         cx.simulate_keystrokes("down down enter");
         cx.run_until_parked();
         assert_eq!(
@@ -8541,9 +8577,16 @@ bind '"\C-v": "handed\n"'
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
         enter_link_menu(&mut cx);
-        // Back onto the link, off the entries: nothing is highlighted.
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
+        assert!(
+            !link_menu_focused(&view, &mut cx),
+            "back on the link the menu gave the keyboard back"
+        );
+        // Entering again gives the menu the keyboard; from nothing or from
+        // the entry under the pointer, Up twice is back at "Open file", so
+        // Enter shows the viewer and the menu offers no opener.
+        enter_link_menu(&mut cx);
         cx.simulate_keystrokes("up up enter");
         cx.run_until_parked();
         assert_eq!(
@@ -8939,6 +8982,53 @@ bind '"\C-v": "handed\n"'
         cx.run_until_parked();
         assert_eq!(reports(&rx), ["c"], "typing reaches the program");
         assert!(events.borrow().is_empty(), "and nothing was chosen");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// PR #1310, review round 5: the pointer entering the menu gives it the
+    /// keyboard, and moving back onto the same link without Escape gives
+    /// that back to the pane while the menu stays open on its link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn typing_reaches_the_program_after_leaving_the_menu_entry_for_the_link(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        cx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        let at = on("src/main.rs", &cx, &view);
+        let open = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| view.link_menu.as_ref().map(|open| open.link))
+        };
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(open(&cx), Some(0), "the menu is open under the pointer");
+        enter_link_menu(&mut cx);
+        assert!(
+            link_menu_focused(&view, &mut cx),
+            "the pointer on it gives it the keyboard"
+        );
+
+        // Back onto the link, no Escape: the menu stays and the keyboard
+        // returns to the pane.
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(open(&cx), Some(0), "the menu stays open on its link");
+        assert!(
+            !link_menu_focused(&view, &mut cx),
+            "the menu no longer has the keyboard"
+        );
+        cx.simulate_keystrokes("c");
+        cx.run_until_parked();
+        assert_eq!(reports(&rx), ["c"], "typing reaches the program");
+        assert!(events.borrow().is_empty(), "and nothing was chosen");
+
+        // The pointer on an entry again gives the menu the keyboard again.
+        enter_link_menu(&mut cx);
+        assert!(
+            link_menu_focused(&view, &mut cx),
+            "the pointer on it gives it the keyboard again"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
