@@ -256,9 +256,10 @@ fn copy_missing(
                 copied.push(dest);
             } else if is_root
                 && text == PROFILES_FILE
-                && should_replace_seeded_profiles(&source, &dest)
+                && let Some((expected_dest, source_text)) =
+                    seeded_profiles_replacement(&source, &dest)
+                && replace_file_atomically(&source, &dest, &expected_dest, &source_text)?
             {
-                copy_file_atomically(&source, &dest)?;
                 copied.push(dest);
             }
         }
@@ -271,7 +272,7 @@ fn is_valid_profiles_doc(value: &serde_json::Value) -> bool {
         return false;
     };
     obj.get("kind").and_then(|v| v.as_str()) == Some(PROFILES_KIND)
-        && obj.get("version").and_then(|v| v.as_u64()) == Some(1)
+        && obj.get("version").and_then(|v| v.as_f64()) == Some(1.0)
         && obj
             .get("profiles")
             .is_some_and(serde_json::Value::is_object)
@@ -320,41 +321,55 @@ fn is_empty_seeded_profiles(value: &serde_json::Value) -> bool {
     true
 }
 
-fn should_replace_seeded_profiles(source: &Path, dest: &Path) -> bool {
+fn seeded_profiles_replacement(source: &Path, dest: &Path) -> Option<(String, String)> {
     if !dest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-        return false;
+        return None;
     }
-    let Ok(dest_text) = std::fs::read_to_string(dest) else {
-        return false;
-    };
-    let Ok(dest_json) = serde_json::from_str::<serde_json::Value>(&dest_text) else {
-        return false;
-    };
+    let dest_text = std::fs::read_to_string(dest).ok()?;
+    let dest_json = serde_json::from_str::<serde_json::Value>(&dest_text).ok()?;
     if !is_empty_seeded_profiles(&dest_json) {
-        return false;
+        return None;
     }
-    let Ok(source_text) = std::fs::read_to_string(source) else {
-        return false;
-    };
-    let Ok(source_json) = serde_json::from_str::<serde_json::Value>(&source_text) else {
-        return false;
-    };
-    is_valid_profiles_doc(&source_json) && !is_empty_seeded_profiles(&source_json)
+    let source_text = std::fs::read_to_string(source).ok()?;
+    let source_json = serde_json::from_str::<serde_json::Value>(&source_text).ok()?;
+    (is_valid_profiles_doc(&source_json) && !is_empty_seeded_profiles(&source_json))
+        .then_some((dest_text, source_text))
 }
 
-fn copy_file_atomically(source: &Path, dest: &Path) -> std::io::Result<()> {
+fn replace_file_atomically(
+    source: &Path,
+    dest: &Path,
+    expected_dest: &str,
+    source_text: &str,
+) -> std::io::Result<bool> {
+    use std::io::Write as _;
+
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let temp = dest.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let result = (|| {
-        std::fs::copy(source, &temp)?;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&temp)?
-            .sync_all()?;
-        std::fs::rename(&temp, dest)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(source_text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if let Ok(meta) = std::fs::metadata(source) {
+            std::fs::set_permissions(&temp, meta.permissions())?;
+        }
+        if std::fs::read_to_string(dest).ok().as_deref() != Some(expected_dest) {
+            let _ = std::fs::remove_file(&temp);
+            return Ok(false);
+        }
+        std::fs::rename(&temp, dest)?;
+        Ok(true)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
