@@ -7843,6 +7843,32 @@ bind '"\C-v": "handed\n"'
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// PR #1310, round 6: the OSC 8 links of an unchanged pane are not
+    /// added again on every repaint: the links each frame draws stay as many.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_osc_8_links_of_an_unchanged_pane_do_not_grow_with_repaints(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = linked_folder();
+        let (view, mut cx, _rx, _events) = linked_pane(cx, &dir);
+        program_wrote(
+            &view,
+            &mut cx,
+            b"\x1b[2;1H\x1b]8;;https://e.com/a\x07text\x1b]8;;\x07 ",
+        );
+        cx.run_until_parked();
+        let drawn = |view: &Entity<super::TerminalView>, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.link_bounds.borrow().len())
+        };
+        let counts: Vec<usize> = (0..4).map(|_| drawn(&view, &mut cx)).collect();
+        assert!(counts[0] > 0, "the pane's links are drawn");
+        assert_eq!(counts, [counts[0]; 4], "as many on every repaint");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// PR #1310, round 5 (S2, S5): a program's OSC 8 hyperlink is a web
     /// link on its cells, to its URI, whichever the scheme; a changed URI on
     /// the same text is other rows, so its links are read again; and its

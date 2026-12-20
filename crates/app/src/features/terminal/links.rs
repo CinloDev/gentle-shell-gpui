@@ -363,6 +363,10 @@ pub(super) struct Links {
     visit: u64,
     seen: Seen,
     spans: Vec<LinkSpan>,
+    /// PR #1310, round 6: how many of `spans`, at its end, are the OSC 8
+    /// links the last frame added after the scan's: the next frame replaces
+    /// them, so a pane left open adds none again.
+    hyperlinks: usize,
 }
 
 impl Links {
@@ -392,7 +396,11 @@ impl Links {
             self.key = Some(key);
         }
         // PR #1310, round 5: the program's OSC 8 links ask the disk nothing.
+        // Round 6: they replace the last frame's, and are not added to them.
+        let scanned = self.spans.len() - self.hyperlinks;
+        self.spans.truncate(scanned);
         self.spans.extend(hyperlink_spans(&lines, &|id| uri_of(id)));
+        self.hyperlinks = self.spans.len() - scanned;
         &self.spans
     }
 
@@ -427,6 +435,7 @@ impl Links {
             self.seen.clear();
         }
         self.asked_in = self.folders.clone();
+        self.hyperlinks = 0;
         self.spans = spans(
             lines,
             &self.folders,
