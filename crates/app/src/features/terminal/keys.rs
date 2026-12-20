@@ -299,7 +299,11 @@ pub(crate) fn key_to_bytes_with(
     modified: bool,
 ) -> Option<Vec<u8>> {
     let m = &ks.modifiers;
-    let key = single_char(&ks.key).filter(char::is_ascii);
+    // Backspace is no single character: its `CSI u` codepoint is DEL's, 127.
+    let key = match (single_char(&ks.key).filter(char::is_ascii), ks.key.as_str()) {
+        (None, "backspace") => Some(char::from(0x7f)),
+        (key, _) => key,
+    };
     if let (true, Some(c)) = (modified && m.control && m.shift && !m.platform, key) {
         let param = modifier_param(ks);
         return Some(format!("\x1b[{};{param}u", c as u32).into_bytes());
@@ -464,6 +468,32 @@ mod tests {
             key_char: key_char.map(Into::into),
         }
     }
+
+    /// Ctrl+Shift+Backspace is told apart from Ctrl+Backspace when the program
+    /// asked: Backspace has no character of its own, and is codepoint 127
+    /// (DEL) in the `CSI u` form.
+    #[test]
+    fn ctrl_shift_backspace_reaches_the_program_apart_from_ctrl_backspace_when_asked() {
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let backspace = ks("backspace", None, ctrl_shift);
+        assert_eq!(
+            key_to_bytes_with(&backspace, false, true).unwrap(),
+            b"\x1b[127;6u"
+        );
+        assert_eq!(
+            key_to_bytes_with(&backspace, false, false).unwrap(),
+            b"\x08"
+        );
+        assert_eq!(
+            key_to_bytes_with(&ks("backspace", None, ctrl()), false, true).unwrap(),
+            b"\x08"
+        );
+    }
+
     fn none() -> Modifiers {
         Modifiers::default()
     }

@@ -1531,7 +1531,8 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let app_cursor = self.term.lock().mode().contains(Mode::APP_CURSOR);
-        if let Some(bytes) = keys::key_to_bytes(&action.0, app_cursor) {
+        let bytes = keys::key_to_bytes_with(&action.0, app_cursor, self.keys_disambiguated());
+        if let Some(bytes) = bytes {
             self.shell_key(&bytes, cx);
         }
     }
