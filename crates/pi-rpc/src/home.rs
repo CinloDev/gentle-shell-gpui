@@ -193,6 +193,8 @@ fn bundled_config_home(launcher: &Path) -> Option<PathBuf> {
 
 /// The marker a finished adoption leaves in the new config folder.
 const ADOPTED_MARKER: &str = ".adopted-standalone-config";
+const PROFILES_FILE: &str = "profiles.json";
+const PROFILES_KIND: &str = "gentle-pi.agent_model_profiles";
 
 /// Gentle Shell's self-contained install (4.7) keeps its config in
 /// `<prefix>/config/gentle-ai` and never reads the folder an older launcher
@@ -213,13 +215,15 @@ pub fn adopt_standalone_config() -> std::io::Result<Vec<PathBuf>> {
 
 /// Copy into `target` every file of `legacy` it doesn't have yet, recursively
 /// (lock and temporary files skipped), once: a marker in `target` keeps a
-/// file the user later deletes from coming back.
+/// file the user later deletes from coming back. An empty seeded placeholder
+/// `profiles.json` at the root of `target` is replaced when `legacy` has
+/// real saved profiles.
 fn adopt_into(legacy: &Path, target: &Path) -> std::io::Result<Vec<PathBuf>> {
     if target.join(ADOPTED_MARKER).exists() {
         return Ok(Vec::new());
     }
     let mut copied = Vec::new();
-    copy_missing(legacy, target, &mut copied)?;
+    copy_missing(legacy, target, true, &mut copied)?;
     std::fs::write(
         target.join(ADOPTED_MARKER),
         format!("copied from {}\n", legacy.display()),
@@ -227,7 +231,12 @@ fn adopt_into(legacy: &Path, target: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(copied)
 }
 
-fn copy_missing(from: &Path, to: &Path, copied: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn copy_missing(
+    from: &Path,
+    to: &Path,
+    is_root: bool,
+    copied: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -239,14 +248,118 @@ fn copy_missing(from: &Path, to: &Path, copied: &mut Vec<PathBuf>) -> std::io::R
         let (source, dest) = (entry.path(), to.join(&name));
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            copy_missing(&source, &dest, copied)?;
-        } else if kind.is_file() && !dest.exists() {
-            // `fs::copy` keeps the permission bits (0600 policies stay private).
-            std::fs::copy(&source, &dest)?;
-            copied.push(dest);
+            copy_missing(&source, &dest, false, copied)?;
+        } else if kind.is_file() {
+            if !dest.exists() {
+                // `fs::copy` keeps the permission bits (0600 policies stay private).
+                std::fs::copy(&source, &dest)?;
+                copied.push(dest);
+            } else if is_root
+                && text == PROFILES_FILE
+                && should_replace_seeded_profiles(&source, &dest)
+            {
+                copy_file_atomically(&source, &dest)?;
+                copied.push(dest);
+            }
         }
     }
     Ok(())
+}
+
+fn is_valid_profiles_doc(value: &serde_json::Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.get("kind").and_then(|v| v.as_str()) == Some(PROFILES_KIND)
+        && obj.get("version").and_then(|v| v.as_u64()) == Some(1)
+        && obj
+            .get("profiles")
+            .is_some_and(serde_json::Value::is_object)
+}
+
+/// Whether `value` is an empty seeded bootstrap `profiles.json` (`profiles` is
+/// empty or only `{"current": {}}`, with no `active`, no non-empty `workflow`,
+/// and no unknown top-level keys).
+fn is_empty_seeded_profiles(value: &serde_json::Value) -> bool {
+    if !is_valid_profiles_doc(value) {
+        return false;
+    }
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    for (key, val) in obj {
+        match key.as_str() {
+            "kind" | "version" => {}
+            "active" => {
+                if !val.is_null() {
+                    return false;
+                }
+            }
+            "workflow" => {
+                if !val.is_null() && !val.as_object().is_some_and(|w| w.is_empty()) {
+                    return false;
+                }
+            }
+            "profiles" => {
+                let Some(profiles) = val.as_object() else {
+                    return false;
+                };
+                let empty_or_current = profiles.is_empty()
+                    || (profiles.len() == 1
+                        && profiles
+                            .get("current")
+                            .and_then(|v| v.as_object())
+                            .is_some_and(|c| c.is_empty()));
+                if !empty_or_current {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn should_replace_seeded_profiles(source: &Path, dest: &Path) -> bool {
+    if !dest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(dest_text) = std::fs::read_to_string(dest) else {
+        return false;
+    };
+    let Ok(dest_json) = serde_json::from_str::<serde_json::Value>(&dest_text) else {
+        return false;
+    };
+    if !is_empty_seeded_profiles(&dest_json) {
+        return false;
+    }
+    let Ok(source_text) = std::fs::read_to_string(source) else {
+        return false;
+    };
+    let Ok(source_json) = serde_json::from_str::<serde_json::Value>(&source_text) else {
+        return false;
+    };
+    is_valid_profiles_doc(&source_json) && !is_empty_seeded_profiles(&source_json)
+}
+
+fn copy_file_atomically(source: &Path, dest: &Path) -> std::io::Result<()> {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = dest.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        std::fs::copy(source, &temp)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&temp)?
+            .sync_all()?;
+        std::fs::rename(&temp, dest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -551,6 +664,92 @@ mod tests {
         assert!(!target.join("profiles.json").exists());
         // The old folder is untouched.
         assert!(legacy.join("profiles.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn adoption_replaces_empty_seeded_profiles_with_legacy_profiles() {
+        let root = std::env::temp_dir().join(format!("gs-adopt-seeded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (legacy, target) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        let seeded =
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}}}"#;
+        let saved = r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"active":"fast","profiles":{"current":{},"fast":{"orchestrator":{"model":"openai/gpt-5"}}},"workflow":{"fast":{"orchestratorMode":"delegate"}}}"#;
+        std::fs::write(legacy.join("profiles.json"), saved).unwrap();
+        std::fs::write(target.join("profiles.json"), seeded).unwrap();
+
+        let copied = adopt_into(&legacy, &target).unwrap();
+        assert_eq!(copied, vec![target.join("profiles.json")]);
+        assert_eq!(
+            std::fs::read_to_string(target.join("profiles.json")).unwrap(),
+            saved
+        );
+        // Second run is a no-op because the adoption marker is now written.
+        std::fs::write(target.join("profiles.json"), seeded).unwrap();
+        assert!(adopt_into(&legacy, &target).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target.join("profiles.json")).unwrap(),
+            seeded
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn adoption_keeps_non_empty_target_profiles_and_ignores_invalid_or_empty_legacy() {
+        let root = std::env::temp_dir().join(format!("gs-adopt-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seeded =
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}}}"#;
+        let saved = r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"active":"work","profiles":{"work":{"orchestrator":{"model":"anthropic/claude"}}}}"#;
+
+        // 1. Target already has real profiles: never overwritten.
+        let (legacy1, target1) = (root.join("old1"), root.join("new1"));
+        std::fs::create_dir_all(&legacy1).unwrap();
+        std::fs::create_dir_all(&target1).unwrap();
+        let target_saved = r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"active":"mine","profiles":{"mine":{}}}"#;
+        std::fs::write(legacy1.join("profiles.json"), saved).unwrap();
+        std::fs::write(target1.join("profiles.json"), target_saved).unwrap();
+        assert!(adopt_into(&legacy1, &target1).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target1.join("profiles.json")).unwrap(),
+            target_saved
+        );
+
+        // 2. Legacy is invalid JSON: empty seeded target is left intact.
+        let (legacy2, target2) = (root.join("old2"), root.join("new2"));
+        std::fs::create_dir_all(&legacy2).unwrap();
+        std::fs::create_dir_all(&target2).unwrap();
+        std::fs::write(legacy2.join("profiles.json"), "{broken").unwrap();
+        std::fs::write(target2.join("profiles.json"), seeded).unwrap();
+        assert!(adopt_into(&legacy2, &target2).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target2.join("profiles.json")).unwrap(),
+            seeded
+        );
+
+        // 3. Legacy is also an empty seeded placeholder: not copied.
+        let (legacy3, target3) = (root.join("old3"), root.join("new3"));
+        std::fs::create_dir_all(&legacy3).unwrap();
+        std::fs::create_dir_all(&target3).unwrap();
+        std::fs::write(legacy3.join("profiles.json"), seeded).unwrap();
+        std::fs::write(target3.join("profiles.json"), seeded).unwrap();
+        assert!(adopt_into(&legacy3, &target3).unwrap().is_empty());
+
+        // 4. Nested backups/profiles.json is never replaced when already present.
+        let (legacy4, target4) = (root.join("old4"), root.join("new4"));
+        std::fs::create_dir_all(legacy4.join("backups")).unwrap();
+        std::fs::create_dir_all(target4.join("backups")).unwrap();
+        std::fs::write(legacy4.join("backups").join("profiles.json"), saved).unwrap();
+        std::fs::write(target4.join("backups").join("profiles.json"), seeded).unwrap();
+        assert!(adopt_into(&legacy4, &target4).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target4.join("backups").join("profiles.json")).unwrap(),
+            seeded
+        );
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 
