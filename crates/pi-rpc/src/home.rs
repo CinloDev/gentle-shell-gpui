@@ -256,10 +256,10 @@ fn copy_missing(
                 copied.push(dest);
             } else if is_root
                 && text == PROFILES_FILE
-                && let Some((expected_dest, source_text)) =
+                && let Some((expected_dest, source_bytes)) =
                     seeded_profiles_replacement(&source, &dest)?
             {
-                replace_file_atomically(&source, &dest, &expected_dest, &source_text)?;
+                replace_file_atomically(&source, &dest, &expected_dest, &source_bytes)?;
                 copied.push(dest);
             }
         }
@@ -324,32 +324,32 @@ fn is_empty_seeded_profiles(value: &serde_json::Value) -> bool {
 fn seeded_profiles_replacement(
     source: &Path,
     dest: &Path,
-) -> std::io::Result<Option<(String, String)>> {
+) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
     if !dest.symlink_metadata()?.is_file() {
         return Ok(None);
     }
-    let dest_text = std::fs::read_to_string(dest)?;
-    let Ok(dest_json) = serde_json::from_str::<serde_json::Value>(&dest_text) else {
+    let dest_bytes = std::fs::read(dest)?;
+    let Ok(dest_json) = serde_json::from_slice::<serde_json::Value>(&dest_bytes) else {
         return Ok(None);
     };
     if !is_empty_seeded_profiles(&dest_json) {
         return Ok(None);
     }
-    let source_text = std::fs::read_to_string(source)?;
-    let Ok(source_json) = serde_json::from_str::<serde_json::Value>(&source_text) else {
+    let source_bytes = std::fs::read(source)?;
+    let Ok(source_json) = serde_json::from_slice::<serde_json::Value>(&source_bytes) else {
         return Ok(None);
     };
     Ok(
         (is_valid_profiles_doc(&source_json) && !is_empty_seeded_profiles(&source_json))
-            .then_some((dest_text, source_text)),
+            .then_some((dest_bytes, source_bytes)),
     )
 }
 
 fn replace_file_atomically(
     source: &Path,
     dest: &Path,
-    expected_dest: &str,
-    source_text: &str,
+    expected_dest: &[u8],
+    source_bytes: &[u8],
 ) -> std::io::Result<()> {
     use std::io::Write as _;
 
@@ -367,13 +367,13 @@ fn replace_file_atomically(
             options.mode(0o600);
         }
         let mut file = options.open(&temp)?;
-        file.write_all(source_text.as_bytes())?;
+        file.write_all(source_bytes)?;
         file.sync_all()?;
         drop(file);
         if let Ok(meta) = std::fs::metadata(source) {
             std::fs::set_permissions(&temp, meta.permissions())?;
         }
-        if std::fs::read_to_string(dest)? != expected_dest {
+        if std::fs::read(dest)? != expected_dest {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "profiles.json changed during adoption",
