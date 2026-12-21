@@ -321,6 +321,44 @@ fn is_empty_seeded_profiles(value: &serde_json::Value) -> bool {
     true
 }
 
+fn is_valid_profile_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.len() <= 64
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !matches!(name, "constructor" | "prototype")
+}
+
+/// Whether `value` is a valid `profiles.json` document containing at least one
+/// valid saved profile (either a non-`current` profile with a valid name and
+/// object value, or a `current` profile with routing or workflow settings).
+fn has_valid_saved_profiles(value: &serde_json::Value) -> bool {
+    if !is_valid_profiles_doc(value) {
+        return false;
+    }
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let Some(profiles) = obj.get("profiles").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let current_has_workflow = obj
+        .get("workflow")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|workflow| workflow.get("current"))
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|entry| !entry.is_empty());
+    profiles.iter().any(|(name, config)| {
+        if !is_valid_profile_name(name) {
+            return false;
+        }
+        let Some(routing) = config.as_object() else {
+            return false;
+        };
+        name != "current" || !routing.is_empty() || current_has_workflow
+    })
+}
+
 fn seeded_profiles_replacement(
     source: &Path,
     dest: &Path,
@@ -339,10 +377,7 @@ fn seeded_profiles_replacement(
     let Ok(source_json) = serde_json::from_slice::<serde_json::Value>(&source_bytes) else {
         return Ok(None);
     };
-    Ok(
-        (is_valid_profiles_doc(&source_json) && !is_empty_seeded_profiles(&source_json))
-            .then_some((dest_bytes, source_bytes)),
-    )
+    Ok(has_valid_saved_profiles(&source_json).then_some((dest_bytes, source_bytes)))
 }
 
 fn replace_file_atomically(
@@ -774,6 +809,31 @@ mod tests {
             std::fs::read_to_string(target4.join("backups").join("profiles.json")).unwrap(),
             seeded
         );
+
+        // 5. Legacy with empty `profiles` and dangling `active` (or only invalid
+        //    profile entries) has no valid saved profiles and must not replace
+        //    the seeded destination.
+        for (idx, legacy_content) in [
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{},"active":"missing"}"#,
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"bad name!":{"orchestrator":{"model":"openai/gpt-5"}},"work":"not-an-object"}}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (legacy_n, target_n) = (
+                root.join(format!("old_invalid_{idx}")),
+                root.join(format!("new_invalid_{idx}")),
+            );
+            std::fs::create_dir_all(&legacy_n).unwrap();
+            std::fs::create_dir_all(&target_n).unwrap();
+            std::fs::write(legacy_n.join("profiles.json"), legacy_content).unwrap();
+            std::fs::write(target_n.join("profiles.json"), seeded).unwrap();
+            assert!(adopt_into(&legacy_n, &target_n).unwrap().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(target_n.join("profiles.json")).unwrap(),
+                seeded
+            );
+        }
 
         std::fs::remove_dir_all(&root).unwrap();
     }
