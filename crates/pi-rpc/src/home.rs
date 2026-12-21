@@ -336,18 +336,16 @@ fn has_valid_saved_profiles(value: &serde_json::Value) -> bool {
     if !is_valid_profiles_doc(value) {
         return false;
     }
-    let Some(obj) = value.as_object() else {
+    let Some(profiles) = value["profiles"].as_object() else {
         return false;
     };
-    let Some(profiles) = obj.get("profiles").and_then(serde_json::Value::as_object) else {
-        return false;
+    // Match gentle-core's normalize_workflow: unknown modes and defaults are discarded.
+    let current = &value["workflow"]["current"];
+    let current_has_workflow = match current["orchestratorMode"].as_str() {
+        Some("full-delegation") => true,
+        Some("organic") => current["controlledEngineering"].as_bool() == Some(true),
+        _ => false,
     };
-    let current_has_workflow = obj
-        .get("workflow")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|workflow| workflow.get("current"))
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|entry| !entry.is_empty());
     profiles.iter().any(|(name, config)| {
         if !is_valid_profile_name(name) {
             return false;
@@ -754,6 +752,19 @@ mod tests {
             std::fs::read_to_string(target.join("profiles.json")).unwrap(),
             seeded
         );
+        // A meaningful workflow alone is enough to preserve an otherwise empty current profile.
+        for (idx, saved) in [
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}},"workflow":{"current":{"orchestratorMode":"full-delegation"}}}"#,
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}},"workflow":{"current":{"orchestratorMode":"organic","controlledEngineering":true}}}"#,
+        ].into_iter().enumerate() {
+            let target = root.join(format!("workflow-{idx}"));
+            std::fs::create_dir(&target).unwrap();
+            let dest = target.join("profiles.json");
+            std::fs::write(legacy.join("profiles.json"), saved).unwrap();
+            std::fs::write(&dest, seeded).unwrap();
+            assert_eq!(adopt_into(&legacy, &target).unwrap(), [target.join("profiles.json")]);
+            assert_eq!(std::fs::read_to_string(dest).unwrap(), saved);
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -815,6 +826,8 @@ mod tests {
         //    the seeded destination.
         for (idx, legacy_content) in [
             r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{},"active":"missing"}"#,
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}},"workflow":{"current":{"orchestratorMode":"not-a-mode"}}}"#,
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}},"workflow":{"current":{"orchestratorMode":"organic"}}}"#,
             r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"bad name!":{"orchestrator":{"model":"openai/gpt-5"}},"work":"not-an-object"}}"#,
         ]
         .into_iter()
