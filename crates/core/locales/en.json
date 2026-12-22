@@ -4248,6 +4248,7 @@
   "keymap.action.terminal::Complete": "Complete",
   "keymap.action.terminal::Copy": "Copy",
   "keymap.action.terminal::Paste": "Paste",
+  "keymap.action.terminal::PasteOrCtrlV": "Paste or ctrl v",
   "settings.appearance.layout.tool.files": "Files",
   "settings.appearance.layout.tool.git": "Git",
   "settings.appearance.layout.tool.history": "Git History",
