@@ -19,6 +19,17 @@ impl Workspace {
             .is_some_and(|f| f.return_to.is_some())
     }
 
+    /// The floating terminal's focus, while it is shown and has the keyboard.
+    pub(super) fn focused_floating_terminal(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        let float = self.floating_terminal.as_ref()?;
+        let focus = float.view.focus_handle(cx);
+        (float.return_to.is_some() && focus.is_focused(window)).then_some(focus)
+    }
+
     /// A launcher is about to reveal and focus its destination. Drop only
     /// the presentation, without restoring stale focus or stopping the PTY.
     pub(crate) fn dismiss_floating_terminal(&mut self, cx: &mut Context<Self>) {
