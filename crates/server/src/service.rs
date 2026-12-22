@@ -67,6 +67,20 @@ pub fn drop_forwarded_agent() {
     }
 }
 
+/// The launch agent's variable for the PATH `install` read ([`plist_text`]).
+/// Not `PATH`: `run` searches it only while the login shell can't be read
+/// ([`use_installed_path`]), so the login shell doesn't inherit it, a
+/// folder removed from the login shell isn't searched once it answers, and
+/// the Tailscale CLI that names tailnet callers is never taken from it.
+const INSTALLED_PATH: &str = "GENTLE_SHELL_SERVER_PATH";
+
+/// Search the PATH `install` kept in the launch agent, if any, while the
+/// login shell can't be read (right after login it can time out, #1440):
+/// what `run` does before serving.
+pub fn use_installed_path() {
+    pi_rpc::set_path_fallback(std::env::var_os(INSTALLED_PATH));
+}
+
 /// Whether the process starting the server runs inside an SSH session.
 fn inside_ssh(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     ["SSH_CONNECTION", "SSH_CLIENT"]
@@ -614,8 +628,9 @@ fn install_launchd(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
     }
     let mut args = vec![exe.display().to_string(), "run".into()];
     args.extend(options.args());
-    // As for systemd: launchd's PATH lacks the login shell's folders, and
-    // reading them when the agent starts at login can time out (#1440).
+    // launchd's PATH lacks the login shell's folders, and reading them when
+    // the agent starts at login can time out (#1440): `run` searches this
+    // one meanwhile (`use_installed_path`).
     let path =
         launchd_path(std::env::split_paths(&pi_rpc::child_path()).filter(|dir| dir.is_dir()));
     std::fs::write(&plist, plist_text(&args, &paths.log, path.as_deref()))
@@ -646,7 +661,8 @@ fn uninstall_launchd() -> Result<Option<String>> {
 }
 
 /// The launchd agent running `args`, restarted when it fails, its output
-/// in `log`, with `path` ([`launchd_path`]) as its PATH when there is one.
+/// in `log`, with `path` ([`launchd_path`]) as [`INSTALLED_PATH`] when
+/// there is one.
 fn plist_text(args: &[String], log: &Path, path: Option<&str>) -> String {
     let escape = |text: &str| {
         text.replace('&', "&amp;")
@@ -660,7 +676,7 @@ fn plist_text(args: &[String], log: &Path, path: Option<&str>) -> String {
     let log = escape(&log.display().to_string());
     let environment = path.map_or_else(String::new, |path| {
         format!(
-            "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    \
+            "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>{INSTALLED_PATH}</key>\n    \
              <string>{}</string>\n  </dict>\n",
             escape(path)
         )
@@ -879,10 +895,14 @@ mod tests {
             Some("/Users/me/.local/bin:/Users/A&B/bin:/usr/bin")
         );
         let text = plist_text(&args, log, path.as_deref());
+        // Not as its PATH: the server searches it only while the login
+        // shell can't be read, never for the Tailscale CLI, and the login
+        // shell doesn't inherit it.
         assert!(text.contains(
-            "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    \
+            "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>GENTLE_SHELL_SERVER_PATH</key>\n    \
              <string>/Users/me/.local/bin:/Users/A&amp;B/bin:/usr/bin</string>\n  </dict>\n"
         ));
+        assert!(!text.contains("<key>PATH</key>"));
         // Nothing an agent can carry: no key, launchd's default PATH.
         assert!(!plist_text(&args, log, None).contains("EnvironmentVariables"));
         assert_eq!(launchd_path(["relative"].map(PathBuf::from)), None);

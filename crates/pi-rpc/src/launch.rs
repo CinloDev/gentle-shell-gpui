@@ -1438,6 +1438,31 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     find_on_path(|path| which::which_in(name, Some(path), &cwd).ok())
 }
 
+/// `name` as [`find_program`] finds it, but never on the
+/// [`set_path_fallback`] PATH, which is no login PATH read now: for a
+/// program trusted to vouch for something (the Tailscale CLI that names a
+/// tailnet caller), not just run.
+pub fn find_program_unaided(name: &str) -> Option<PathBuf> {
+    let cwd = std::env::temp_dir();
+    let path = || {
+        // Computed first, as `find_program` would.
+        let _ = base_path();
+        let extra = EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        with_extra(&extra, unaided_base(&BASE_PATH))
+    };
+    find_on_path_in(path, |path| which::which_in(name, Some(path), &cwd).ok())
+}
+
+/// A PATH searched in place of the login PATH while the login shell can't
+/// be read, or `None`: the one `gentle-shell-server install` read, which
+/// its launch agent keeps (reading it right after login can time out,
+/// #1440). [`find_program_unaided`] never searches it, and `forget_cached`
+/// keeps it. Set before first use.
+pub fn set_path_fallback(path: Option<OsString>) {
+    BASE_PATH.lock().unwrap_or_else(|e| e.into_inner()).fallback =
+        path.filter(|path| !path.is_empty());
+}
+
 /// The merged search PATH handed to every child.
 pub fn child_path() -> OsString {
     search_path()
@@ -1732,6 +1757,11 @@ struct BasePath {
     /// [`FAILED_READ_RETRY`] later, so a shell that always fails or hangs
     /// doesn't cost every lookup a run of up to [`LOGIN_PATH_TIMEOUT`].
     failed_at: Option<std::time::Instant>,
+    /// Searched in place of a login PATH that couldn't be read
+    /// ([`set_path_fallback`]).
+    fallback: Option<OsString>,
+    /// `value` searches `fallback` in place of an unread login PATH.
+    on_fallback: bool,
 }
 
 /// How long after a failed login shell read a miss reads it again.
@@ -1745,6 +1775,8 @@ impl BasePath {
             offered: false,
             provisional: false,
             failed_at: None,
+            fallback: None,
+            on_fallback: false,
         }
     }
 
@@ -1754,6 +1786,7 @@ impl BasePath {
         self.offered = true;
         self.provisional = false;
         self.failed_at = None;
+        self.on_fallback = false;
     }
 }
 
@@ -1772,8 +1805,9 @@ fn base_path() -> OsString {
 /// from `source`. The run's first use takes the one saved in `file` for the
 /// same `source`, if any, and reads it again on a thread of its own: a read
 /// that succeeds replaces it in `state` and in `file`; one that fails or
-/// times out leaves both. Otherwise it reads now and saves what it found,
-/// holding `state` so concurrent callers share one run.
+/// times out leaves both. Otherwise it reads now and saves what it found
+/// (`state`'s fallback in its place when the read fails), holding `state`
+/// so concurrent callers share one run.
 fn resolve_base(
     state: &'static Mutex<BasePath>,
     file: Option<PathBuf>,
@@ -1820,9 +1854,21 @@ fn resolve_base(
     // isn't the answer for the whole run: the next miss reads it again.
     base.provisional = fresh.is_none();
     base.failed_at = fresh.is_none().then(std::time::Instant::now);
-    let value = merge_login(fresh);
+    base.on_fallback = fresh.is_none() && base.fallback.is_some();
+    let value = merge_login(fresh.or_else(|| base.fallback.clone()));
     base.value = Some(value.clone());
     value
+}
+
+/// `state`'s PATH without its fallback: while that stands in for a login
+/// PATH that couldn't be read (or the PATH was forgotten meanwhile), the
+/// inherited one alone, as when there is no fallback.
+fn unaided_base(state: &Mutex<BasePath>) -> OsString {
+    let base = state.lock().unwrap_or_else(|e| e.into_inner());
+    match &base.value {
+        Some(value) if !base.on_fallback => value.clone(),
+        _ => merge_login(None),
+    }
 }
 
 /// The run started on the saved login PATH and the fresh read hasn't
@@ -1854,6 +1900,7 @@ fn confirm_base(
     };
     base.provisional = false;
     base.failed_at = None;
+    base.on_fallback = false;
     if let Some(file) = &file {
         save_login_path(file, &source, &fresh);
     }
@@ -1985,7 +2032,11 @@ fn search_path() -> OsString {
 
 /// The login PATH with `extra` first.
 fn search_path_with(extra: &[PathBuf]) -> OsString {
-    let base = base_path();
+    with_extra(extra, base_path())
+}
+
+/// `base` with `extra` first.
+fn with_extra(extra: &[PathBuf], base: OsString) -> OsString {
     if extra.is_empty() {
         return base;
     }
@@ -2737,6 +2788,61 @@ mod tests {
         STATE.lock().unwrap().forget();
         assert_eq!(first_dir(&base()), Path::new("/fresh/bin"));
         assert_eq!(runs(&shell), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The fallback PATH (the one `gentle-shell-server install` kept, #1440)
+    /// stands in for a login shell that can't be read, and only then: once a
+    /// read answers, a folder the login shell no longer has is searched no
+    /// more. Never by an unaided lookup (the Tailscale CLI that names a
+    /// tailnet caller), which searches the inherited PATH alone meanwhile.
+    #[test]
+    fn the_fallback_path_stands_in_only_for_an_unread_login_shell() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("fallback");
+        let captured = dir.join("captured");
+        std::fs::create_dir_all(&captured).unwrap();
+        // Not `tailscale`, which may be on this machine's own PATH.
+        let tailscale = captured.join("gentle-fallback-tailscale");
+        std::fs::write(&tailscale, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tailscale, std::fs::Permissions::from_mode(0o755)).unwrap();
+        STATE.lock().unwrap().fallback = Some(captured.clone().into_os_string());
+        // The first run fails, as one timing out after a reboot does.
+        let shell = fake_shell(
+            &dir,
+            r#"[ "$n" = 1 ] && exit 1; printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /fresh/bin"#,
+        );
+        let base = || resolve_base(&STATE, None, shell.clone(), login_shell_path);
+        let find =
+            |path: &OsString| which::which_in("gentle-fallback-tailscale", Some(path), &dir).ok();
+
+        assert_eq!(
+            first_dir(&base()),
+            captured,
+            "the fallback finds the launcher"
+        );
+        assert_eq!(find(&base()), Some(tailscale.clone()));
+        assert_eq!(unaided_base(&STATE), merge_login(None));
+        assert_eq!(find(&unaided_base(&STATE)), None, "never the verifier");
+
+        {
+            let mut base = STATE.lock().unwrap();
+            // `None` (a clock younger than the delay) counts as past it too.
+            base.failed_at = base
+                .failed_at
+                .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
+        }
+        assert!(confirm_base(&STATE, None, shell.clone(), login_shell_path));
+        assert_eq!(base(), merge_login(Some(OsString::from("/fresh/bin"))));
+        assert_eq!(find(&base()), None, "withdrawn once the shell answers");
+        assert_eq!(unaided_base(&STATE), base());
+
+        // `forget_cached` keeps it for the next failed read.
+        STATE.lock().unwrap().forget();
+        assert_eq!(
+            STATE.lock().unwrap().fallback,
+            Some(captured.clone().into_os_string())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
