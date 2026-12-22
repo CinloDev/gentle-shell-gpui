@@ -9,6 +9,13 @@
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
 //!   of the hub (`hub.rs`) on connect and on every change.
+//! - `GET /api/workspaces`: the host's saved `{owner,workspaces:[{root,name,color}]}`,
+//!   with `cwd` where the root's canonical folder reads otherwise. `owner`
+//!   keeps them: `desktop`, or `server` on a host without the app.
+//! - `POST /api/workspaces/rename` `{name,root,newName}`: `{ok:true}` from the
+//!   owner, a running Desktop or this server.
+//! - `POST /api/workspaces/create` `{name}` or `{root}`: the live Desktop
+//!   selection `{name,root}`; this server saves only a `{root}`.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
 //!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
 //!   `resolved` `{id}`, and `ended` `{reason}` last.
@@ -17,6 +24,9 @@
 //!   `{ok:true}`, or `{error}`.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
 //! - `POST /api/open` `{machine,cwd}`: `{session}`.
+//! - `POST /api/restart` `{machine,session}`: start that idle session's agent
+//!   again, with its conversation, folder and launch settings; `{ok:true}`,
+//!   or `{error}`.
 //! - `GET /api/bots?machine=<id>`: the machine's private bot names and ids.
 //! - `POST /api/bot-create` `{machine,name,cwd,instructions}`: create that bot
 //!   and answer `{machine,bot}` with the definition the machine now holds.
@@ -76,6 +86,8 @@ use crate::hub::{Failure, Hub};
 use crate::tailnet::Tailscale;
 use pi_rpc::remote::relay as wire;
 
+mod workspaces;
+
 /// The port phone access listens on unless told another.
 pub const DEFAULT_PORT: u16 = 47472;
 
@@ -97,9 +109,10 @@ static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 
 /// The Desktop requests the phone may make of a session: what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
-/// the subscription usage, apply a profile). Settings, telemetry, sessions
-/// and credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 13] = [
+/// the subscription usage, apply a profile, resume a conversation of its
+/// project). Settings, telemetry, other projects' conversations and
+/// credentials stay with the computer.
+const DESKTOP_METHODS: [&str; 15] = [
     "get_subscription_usage",
     "refresh_subscription_usage",
     "get_usage_stats",
@@ -113,6 +126,8 @@ const DESKTOP_METHODS: [&str; 13] = [
     "get_config",
     "apply_profile",
     "get_status",
+    "list_sessions",
+    "switch_session",
 ];
 
 /// The most headers a request may have.
@@ -813,6 +828,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/command") => command(hub, &request),
         ("POST", "/api/answer") => answer(hub, &request),
         ("GET", "/api/browse") => browse(hub, &request),
+        ("GET", "/api/workspaces") => workspaces::catalog(hub.state()),
+        ("POST", "/api/workspaces/rename") => workspaces::rename(hub.state(), &request),
+        ("POST", "/api/workspaces/create") => workspaces::create(hub.state(), &request),
         ("GET", "/api/bots") => bots(hub, &request),
         ("POST", "/api/bot-create") => create_bot(hub, &request),
         ("GET", "/api/bot-assignments") => bot_history(hub, &request),
@@ -830,6 +848,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/push") => push_state(auth, &request),
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
+        ("POST", "/api/restart") => restart(hub, &request),
         (
             _,
             "/api/events" | "/api/session" | "/api/browse" | "/api/bots" | "/api/bot-assignments",
@@ -843,7 +862,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/bot-create",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
-        | (_, "/api/approve" | "/api/push" | "/api/close") => {
+        | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
+        | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
         }
         (_, path) if path.starts_with("/api/") => Err((404, "no such API".into())),
@@ -1175,6 +1195,26 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
             "the phone applies a profile to its session only".into(),
         ));
     }
+    let known: &[&str] = match method {
+        "list_sessions" => &["scope", "limit", "cursor"],
+        "switch_session" => &["scope", "id"],
+        _ => return Ok(()),
+    };
+    if params["scope"] != "project" {
+        return Err((
+            403,
+            "the phone resumes only conversations of the session's project".into(),
+        ));
+    }
+    if let Some(other) = params
+        .as_object()
+        .and_then(|params| params.keys().find(|key| !known.contains(&key.as_str())))
+    {
+        return Err((400, format!("{method} takes no {other}")));
+    }
+    if method == "switch_session" && params["id"].as_str().is_none_or(str::is_empty) {
+        return Err((400, "id must be text".into()));
+    }
     Ok(())
 }
 
@@ -1182,6 +1222,16 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
 fn close(hub: &Hub, request: &Request) -> Answer {
     let body = body(request)?;
     match hub.close(text(&body, "machine")?, text(&body, "session")?) {
+        Ok(()) => Ok(json!({"ok": true})),
+        Err(failure) => failed(failure),
+    }
+}
+
+/// `POST /api/restart` `{machine, session}`: start the session's agent
+/// again, as it was.
+fn restart(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    match hub.restart(text(&body, "machine")?, text(&body, "session")?) {
         Ok(()) => Ok(json!({"ok": true})),
         Err(failure) => failed(failure),
     }
@@ -1353,11 +1403,14 @@ fn send(
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Bad Gateway",
     };
     let cache = if no_store {
@@ -1595,6 +1648,9 @@ mod tests {
             ("set_telemetry", json!({})),
             ("reload_credentials", json!({})),
             ("switch_session", json!({})),
+            ("switch_session", json!({"id": "a", "scope": "all"})),
+            ("list_sessions", json!({})),
+            ("list_sessions", json!({"scope": "all"})),
             ("get_config", json!({"store": "settings"})),
             ("get_config", json!({})),
             (
@@ -1613,5 +1669,35 @@ mod tests {
             desktop_allowed("list_jobs", &json!([1])).map_err(|(status, _)| status),
             Err(400)
         );
+    }
+
+    #[test]
+    fn the_phone_lists_and_switches_conversations_of_the_sessions_project_only() {
+        for (method, params) in [
+            ("list_sessions", json!({"scope": "project"})),
+            (
+                "list_sessions",
+                json!({"scope": "project", "limit": 20, "cursor": "c"}),
+            ),
+            ("switch_session", json!({"scope": "project", "id": "5e21"})),
+        ] {
+            assert_eq!(desktop_allowed(method, &params), Ok(()), "{params}");
+        }
+        for (method, params) in [
+            ("switch_session", json!({"scope": "project"})),
+            ("switch_session", json!({"scope": "project", "id": ""})),
+            ("switch_session", json!({"scope": "project", "id": 7})),
+            (
+                "switch_session",
+                json!({"scope": "project", "id": "5e21", "path": "/x"}),
+            ),
+            ("list_sessions", json!({"scope": "project", "cwd": "/x"})),
+        ] {
+            assert_eq!(
+                desktop_allowed(method, &params).map_err(|(status, _)| status),
+                Err(400),
+                "{method} {params}"
+            );
+        }
     }
 }

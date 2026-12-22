@@ -24,6 +24,7 @@
 //! snapshot.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -122,6 +123,8 @@ struct Seen {
     /// when its connection was found gone.
     last_seen: Option<u64>,
     os: Option<String>,
+    /// Whether the current connection has listed sessions, even an empty list.
+    sessions_known: bool,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
 }
@@ -132,6 +135,7 @@ impl Seen {
             status: Status::Connecting,
             last_seen: None,
             os: None,
+            sessions_known: false,
             sessions: Vec::new(),
         }
     }
@@ -145,6 +149,7 @@ impl Seen {
     }
 
     fn listed(&mut self, sessions: Vec<SessionInfo>) {
+        self.sessions_known = true;
         self.sessions = sessions.into_iter().filter(|s| !s.closed).collect();
     }
 
@@ -155,6 +160,7 @@ impl Seen {
             self.last_seen = Some(now);
         }
         self.status = Status::Unreachable;
+        self.sessions_known = false;
     }
 
     /// The phone's entry for it (`/api/events`).
@@ -191,6 +197,7 @@ impl Seen {
             "host": host,
             "status": self.status.as_str(),
             "lastSeen": self.last_seen,
+            "sessionsKnown": self.sessions_known,
             "sessions": sessions,
         })
     }
@@ -351,6 +358,11 @@ impl Hub {
         hub.spawn(THIS.into(), String::new(), Target::This);
         hub.set_machines(machines);
         hub
+    }
+
+    /// The server's state folder.
+    pub fn state(&self) -> &Path {
+        &self.paths.dir
     }
 
     /// Follow `machines`, the host's list now: a machine no longer in it is
@@ -728,7 +740,7 @@ impl Hub {
     pub fn view(&self, machine: &str, session: &str) -> Result<Watching, Failure> {
         let link = self.link(machine)?;
         let name = link.name.lock().unwrap().clone();
-        let (connection, _) = self
+        let (connection, hello) = self
             .reach(&link.target)
             .map_err(|error| Failure::Unreachable(format!("{error:#}")))?;
         let pending = Pending::default();
@@ -759,6 +771,7 @@ impl Hub {
             machine: machine.to_string(),
             session: session.to_string(),
             connection,
+            restarts_if_idle: wire::supports_restart_if_idle(&hello),
             pending,
             counter: AtomicU64::new(0),
         });
@@ -808,7 +821,8 @@ impl Hub {
     /// Ask Gentle Shell's extension in `session` on `machine` one Desktop
     /// request, `method` with `params`: its answer (`ok`, `data`, `error`).
     /// The relay sends it as the session's `/gentle:desktop` prompt and the
-    /// widget record that answers it reaches only this attachment.
+    /// widget record that answers it reaches only this attachment. A switch of
+    /// conversation is refused while the session is busy ([`Self::idle`]).
     pub fn desktop(
         &self,
         machine: &str,
@@ -816,6 +830,9 @@ impl Hub {
         method: &str,
         params: Value,
     ) -> Result<Value, Failure> {
+        if method == "switch_session" {
+            self.idle(machine, session)?;
+        }
         let viewer = self.viewer(machine, session)?;
         let n = viewer.counter.fetch_add(1, Ordering::Relaxed) + 1;
         let (id, request) = (format!("web-{n}"), format!("web-desktop-{n}"));
@@ -898,6 +915,74 @@ impl Hub {
         }
         let name = link.name.lock().unwrap().clone();
         Err(Failure::Unreachable(format!("{name} is not reachable")))
+    }
+
+    /// `session` as `machine` last listed it, when it neither works nor waits
+    /// for an answer: what would take its agent's conversation away is refused
+    /// otherwise.
+    fn idle(&self, machine: &str, session: &str) -> Result<SessionInfo, Failure> {
+        let link = self.link(machine)?;
+        let seen = link.seen.lock().unwrap();
+        let listed = seen
+            .sessions
+            .iter()
+            .find(|listed| listed.id == session)
+            .ok_or_else(|| Failure::Refused("there is no such session".into()))?;
+        match listed.activity {
+            Some(Activity::Working | Activity::Waiting) => Err(busy()),
+            _ => Ok(listed.clone()),
+        }
+    }
+
+    /// Start idle `session`'s agent on `machine` again, in its folder and with
+    /// the conversation it has now; its server keeps how it was launched,
+    /// which the phone never says. That server decides: it refuses when the
+    /// session works or waits by then, or no longer has that folder and
+    /// conversation. One too old to know the condition is never asked. Its
+    /// viewers are told `detached` once the new agent runs or failed to start.
+    pub fn restart(&self, machine: &str, session: &str) -> Result<(), Failure> {
+        let listed = self.idle(machine, session)?;
+        // An attachment of its own: its snapshot names the conversation, and
+        // its `detached` says when the new agent could not start.
+        let watching = self.view(machine, session)?;
+        if !watching.viewer.restarts_if_idle {
+            return Err(Failure::Unsupported(
+                "that machine's server is too old to restart a session only while it is idle; update it"
+                    .into(),
+            ));
+        }
+        let state = &watching.snapshot["state"];
+        // Without them it would start another conversation, or elsewhere.
+        let (Some(cwd), Some(file)) = (listed.cwd.as_deref(), state["sessionFile"].as_str()) else {
+            return Err(Failure::Refused(
+                "its machine did not say its folder and conversation, so it was not restarted"
+                    .into(),
+            ));
+        };
+        // A refusal carries the restart's id; a success has no answer of its
+        // own, and a `detached` can be another client's close or restart. The
+        // server takes a client's messages in order, so once it answers the
+        // `browse` sent next, a restart it did not refuse is done.
+        let viewer = &watching.viewer;
+        let id = self.next("restart");
+        let mut message = wire::restart_if_idle(session, cwd, file);
+        message["id"] = json!(id);
+        let (answer, refused) = mpsc::channel();
+        viewer.pending.lock().unwrap().insert(id, answer);
+        viewer
+            .connection
+            .send(&message)
+            .map_err(|_| Failure::Unreachable("the machine did not answer".into()))?;
+        let after = self.next("browse");
+        viewer.ask(&after, &wire::browse(&after, ""))?;
+        if let Ok(error) = refused.try_recv() {
+            return Err(refusal(&error));
+        }
+        let failed = watching
+            .records
+            .try_iter()
+            .find_map(|message| message["error"].as_str().map(str::to_string));
+        failed.map_or(Ok(()), |why| Err(Failure::Refused(why)))
     }
 
     /// Answer `session`'s question `id` on `machine` with `answer`'s
@@ -1036,6 +1121,24 @@ fn bad_bot_reply() -> Failure {
     Failure::Unreachable("the machine did not confirm the private bot request".into())
 }
 
+/// `message` without the agent's stderr lines: a `detached` or attach-refusal
+/// `error` may carry them for a client that runs programs, and the hub's
+/// records never do.
+fn without_stop_stderr(mut message: Value) -> Value {
+    if matches!(message["type"].as_str(), Some("detached" | "error"))
+        && let Some(fields) = message.as_object_mut()
+    {
+        fields.remove("stderr");
+    }
+    message
+}
+
+fn busy() -> Failure {
+    Failure::Refused(
+        "that session is working or waiting for an answer; try again once it finishes".into(),
+    )
+}
+
 /// The refusal in `reply`, an `error`.
 fn refusal(reply: &Value) -> Failure {
     Failure::Refused(
@@ -1165,6 +1268,8 @@ pub struct Viewer {
     machine: String,
     session: String,
     connection: Connection,
+    /// Its server honors `restart` with `ifIdle`.
+    restarts_if_idle: bool,
     pending: Pending,
     counter: AtomicU64,
 }
@@ -1222,7 +1327,7 @@ fn dispatch(
         if ours
             && record
             && let Some(sink) = &records
-            && let Err(error) = sink.try_send(message)
+            && let Err(error) = sink.try_send(without_stop_stderr(message))
         {
             if matches!(error, mpsc::TrySendError::Full(_)) {
                 behind.store(true, Ordering::SeqCst);
@@ -1262,6 +1367,9 @@ fn host_name() -> String {
         || {
             // No console window of its own on Windows, like the tailscale CLI.
             let mut command = pi_rpc::command("hostname");
+            // Keep the server's inherited working directory, not the GUI's neutral one.
+            #[cfg(windows)]
+            command.current_dir(std::env::current_dir().ok()?);
             command.stdin(std::process::Stdio::null());
             pi_rpc::output_within(&mut command, Duration::from_secs(5))
                 .filter(|(ok, _)| *ok)
@@ -1321,6 +1429,33 @@ mod tests {
         assert_eq!(named(Some("bee"), unasked), "bee");
         assert_eq!(named(None, || Some("gentleman".into())), "gentleman");
         assert_eq!(named(None, || None), "This machine");
+    }
+
+    #[test]
+    fn a_phone_distinguishes_an_empty_session_listing_from_no_listing() {
+        let mut seen = Seen::new();
+        let entry = |seen: &Seen| seen.to_json("this", "box", true);
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        seen.connected(1_000, None);
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+
+        seen.listed(vec![]);
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+        seen.connected(1_500, Some("linux".into()));
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+
+        seen.lost(2_000);
+        assert_eq!(entry(&seen)["status"], "unreachable");
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        seen.connected(3_000, None);
+        assert_eq!(entry(&seen)["status"], "connected");
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+        seen.listed(vec![]);
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
     }
 
     #[test]
@@ -1441,6 +1576,81 @@ mod tests {
         };
         assert_eq!(forward(VIEW_BACKLOG), (VIEW_BACKLOG, false));
         assert_eq!(forward(VIEW_BACKLOG + 50), (VIEW_BACKLOG, true));
+    }
+
+    fn dispatched_records(messages: Vec<Value>) -> Vec<Value> {
+        let (sender, incoming) = async_channel::unbounded();
+        for message in messages {
+            sender.send_blocking(message).unwrap();
+        }
+        drop(sender);
+        let (records, received) = mpsc::sync_channel(VIEW_BACKLOG);
+        let behind = AtomicBool::new(false);
+        dispatch(&incoming, &Pending::default(), "s", records, &behind);
+        received.try_iter().collect()
+    }
+
+    #[test]
+    fn a_detached_reaches_the_phone_records_without_the_agents_stderr() {
+        let message = json!({
+            "type": "detached",
+            "session": "s",
+            "reason": "the session's agent stopped",
+            "exitCode": 7,
+            "stderr": ["line one", "token=secret"],
+        });
+        let got = dispatched_records(vec![message]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["reason"], "the session's agent stopped");
+        assert_eq!(got[0]["exitCode"], 7);
+        assert!(got[0].get("stderr").is_none(), "{}", got[0]);
+    }
+
+    #[test]
+    fn an_attach_refusal_reaches_the_phone_records_without_the_agents_stderr() {
+        let message = json!({
+            "type": "error",
+            "session": "s",
+            "message": "the session's agent stopped",
+            "exitCode": 7,
+            "stderr": ["line one", "token=secret"],
+        });
+        let got = dispatched_records(vec![message]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["message"], "the session's agent stopped");
+        assert_eq!(got[0]["exitCode"], 7);
+        assert_eq!(got[0]["session"], "s");
+        assert!(got[0].get("stderr").is_none(), "{}", got[0]);
+    }
+
+    #[test]
+    fn other_records_and_a_detached_without_stderr_pass_through_unchanged() {
+        let messages = vec![
+            json!({
+                "type": "snapshot",
+                "session": "s",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+            json!({
+                "type": "event",
+                "session": "s",
+                "record": {"type": "tool_execution_end", "stderr": ["kept"]},
+            }),
+            json!({
+                "type": "detached",
+                "session": "s",
+                "reason": "detached by request",
+                "exitCode": 0,
+            }),
+        ];
+        let got = dispatched_records(messages.clone());
+        assert_eq!(got.len(), messages.len());
+        for (got, wanted) in got.iter().zip(&messages) {
+            assert_eq!(
+                serde_json::to_string(got).unwrap(),
+                serde_json::to_string(wanted).unwrap()
+            );
+        }
     }
 
     #[test]
