@@ -242,6 +242,9 @@ pub fn menu(
 /// then names starting with it, then the rest; each group keeps
 /// `commands`' order, so an empty query lists them all as they are.
 pub fn slash_matches(commands: Vec<SlashCommand>, query: &str) -> Vec<SlashCommand> {
+    if query.is_empty() {
+        return commands;
+    }
     let mut matches: Vec<SlashCommand> = commands
         .into_iter()
         .filter(|command| command.name.contains(query))
@@ -324,6 +327,11 @@ mod tests {
             ["nan-mcp", "mcp-tools", "model", "mcp", "old-mcp"]
         );
         assert!(slash_matches(commands, "zzz").is_empty());
+        // Even a nameless command, which that query names exactly, stays put.
+        assert_eq!(
+            names(slash_matches(vec![pi("mcp", false), pi("", false)], "")),
+            ["mcp", ""]
+        );
     }
 
     #[test]
