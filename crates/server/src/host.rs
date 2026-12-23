@@ -1508,31 +1508,13 @@ impl Server {
 
     /// [`Self::remember_file_later`], waiting for the answer here.
     fn remember_file(&self, id: &str) {
-        if let Some(AgentState { file, name, .. }) = self.read_agent_state(id) {
-            self.remember(id, None, file, name);
-        }
-    }
-
-    /// Keep the conversation file and the name session `id`'s agent said it
-    /// has. With `from`, only while that is still its agent, neither asleep
-    /// nor started again since.
-    fn remember(
-        &self,
-        id: &str,
-        from: Option<&Weak<PiProcess>>,
-        file: Option<String>,
-        name: Option<String>,
-    ) {
+        let Some(AgentState { file, name, .. }) = self.read_agent_state(id) else {
+            return;
+        };
         let mut state = self.state.lock().unwrap();
         let Some(session) = state.session(id) else {
             return;
         };
-        if let Some(from) = from {
-            let running = session.process.as_ref().map(Arc::downgrade);
-            if !running.is_some_and(|running| running.ptr_eq(from)) {
-                return;
-            }
-        }
         let renamed = name.is_some_and(|name| session.rename(&name));
         if file.is_some() && session.session_file != file {
             session.session_file = file;
@@ -1543,6 +1525,14 @@ impl Server {
         if renamed {
             state.announce();
         }
+    }
+
+    /// Whether `file` is the conversation file known of session `id`.
+    fn knows_file(&self, id: &str, file: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state
+            .session(id)
+            .is_some_and(|session| session.session_file.as_deref() == Some(file))
     }
 
     /// Ask about the agent's conversation and busy flags without changing
@@ -4715,11 +4705,13 @@ impl Forwarder {
             && let (Some(file), Some(messages)) = (file, snapshot["messages"].as_array())
             && let Some(before) = crate::earlier::cursor(file, messages)
         {
-            // Read from this file, which the server may not have heard of
-            // yet (a `/resume` just now).
-            if let Some(server) = self.server.upgrade() {
-                let file = Some(file.to_string());
-                server.remember(&self.session, Some(&self.process), file, None);
+            // The pages are read from the file the server knows. It may not
+            // have heard of this one yet (a `/resume` just now): the agent
+            // says which it has, never this snapshot, already old.
+            if let Some(server) = self.server.upgrade()
+                && !server.knows_file(&self.session, file)
+            {
+                server.remember_file(&self.session);
             }
             snapshot["historyBefore"] = json!(before);
         }
