@@ -1404,7 +1404,17 @@ impl Workspace {
     /// The Sign in screen for the active agent: another machine's, when it
     /// follows one of its sessions, else this computer's.
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.active_machine(cx) {
+        self.open_providers_on(self.active_machine(cx), window, cx);
+    }
+
+    /// The Sign in screen of `machine`, else this computer's.
+    pub(super) fn open_providers_on(
+        &mut self,
+        machine: Option<crate::features::providers::OnMachine>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match machine {
             Some(machine) => {
                 let view = cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx));
                 self.attach_providers(view, window, cx);
@@ -1420,11 +1430,18 @@ impl Workspace {
         self.attach_providers(view, window, cx);
     }
 
-    /// The other machine the active agent runs on, when it follows one of
+    /// The other machine the active agent runs on ([`Self::machine_of`]).
+    fn active_machine(&self, cx: &App) -> Option<crate::features::providers::OnMachine> {
+        Self::machine_of(&self.active_session()?, cx)
+    }
+
+    /// The other machine `session`'s agent runs on, when it follows one of
     /// its sessions: its credentials are that machine's. This machine's own
     /// server's sessions use this computer's.
-    fn active_machine(&self, cx: &App) -> Option<crate::features::providers::OnMachine> {
-        let session = self.active_session()?;
+    pub(super) fn machine_of(
+        session: &Entity<SessionView>,
+        cx: &App,
+    ) -> Option<crate::features::providers::OnMachine> {
         let at = session.read(cx).remote_session()?;
         (at.machine != gentle_core::remote_machines::THIS_MACHINE).then(|| {
             crate::features::providers::OnMachine {
@@ -2060,6 +2077,60 @@ mod tests {
             sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
                 assert_eq!(view.machine(), Some(fingerprint.as_str()));
             });
+        }
+
+        /// A Sign in button in a canvas' floating agent signs in where that
+        /// agent runs, this computer, while the workspace's only agent tab
+        /// follows another machine; a button in that tab still goes there.
+        #[gpui_kit::test]
+        fn a_sign_in_button_goes_where_its_agent_runs(cx: &mut TestAppContext) {
+            use crate::features::canvas::{CanvasEvent, CanvasView};
+            use crate::features::session::{SessionEvent, SessionView};
+            use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
+            use gpui_kit::{AppContext as _, Focusable as _};
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, fingerprint) = studio(cx, "canvas", hello);
+            let (remote, local) = cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let remote = ws.active_session().unwrap();
+                    let mut factories = PaneFactories::get(cx);
+                    factories.canvas = Some(std::rc::Rc::new(|path, window, cx| {
+                        let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                        PaneItem {
+                            kind: PaneKind::Canvas,
+                            focus: view.focus_handle(cx),
+                            view: view.into(),
+                            title: std::rc::Rc::new(|_| "canvas".into()),
+                            unsaved: None,
+                        }
+                    }));
+                    cx.set_global(factories);
+                    ws.open_tab(
+                        PaneKind::Canvas,
+                        dir.0.join("canvas.json"),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let pane = &ws.panes[&ws.focused_pane().unwrap()];
+                    let canvas = pane.item.view.clone().downcast::<CanvasView>().unwrap();
+                    let local =
+                        cx.new(|cx| SessionView::new(dir.0.clone(), None, window, cx, false));
+                    canvas.update(cx, |_, cx| {
+                        cx.emit(CanvasEvent::AgentStarted(local.clone()))
+                    });
+                    (remote, local)
+                })
+            });
+            cx.run_until_parked();
+            for (session, machine) in [(local, None), (remote, Some(fingerprint.as_str()))] {
+                session.update(&mut cx, |_, cx| cx.emit(SessionEvent::OpenProviders));
+                cx.run_until_parked();
+                sign_in(&workspace, &mut cx)
+                    .read_with(&cx, |view, _| assert_eq!(view.machine(), machine));
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
         }
 
         /// A local tab's Sign in stays this computer's.
