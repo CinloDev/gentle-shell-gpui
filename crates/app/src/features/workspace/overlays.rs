@@ -1472,7 +1472,13 @@ impl Workspace {
                 // another machine only the tabs following its sessions,
                 // which ask their agent there (`reload_credentials`).
                 ProvidersEvent::Changed(machine) => {
-                    for tab in this.sessions() {
+                    // A canvas' floating agent signs in from its own buttons.
+                    let agents: Vec<_> = this
+                        .panes
+                        .keys()
+                        .filter_map(|id| this.pane_agent(*id, cx))
+                        .collect();
+                    for tab in agents {
                         let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
                         if machine.is_none() || on == *machine {
                             tab.update(cx, |session, cx| session.reload_credentials(window, cx));
@@ -1906,7 +1912,7 @@ mod tests {
 
         use super::super::super::render::tests::drawn_workspace;
         use super::super::super::{Overlay, PaletteAction, Space, Workspace};
-        use crate::features::providers::ProvidersView;
+        use crate::features::providers::{ProvidersEvent, ProvidersView};
         use crate::features::remote::{
             self, OpenSession, SavedMachine, SessionRef, TestLoginConnections,
         };
@@ -2079,51 +2085,59 @@ mod tests {
             });
         }
 
+        /// Opens a canvas tab and, with its toolbar's button, the agent that
+        /// floats in it; `starts` counts the backends that would start.
+        fn canvas_agent(
+            workspace: &Entity<Workspace>,
+            dir: &Scratch,
+            starts: std::rc::Rc<std::cell::Cell<usize>>,
+            cx: &mut VisualTestContext,
+        ) -> Entity<crate::features::session::SessionView> {
+            use crate::features::canvas::CanvasView;
+            use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
+            use gpui_kit::{AppContext as _, Focusable as _};
+            cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(starts));
+                let mut factories = PaneFactories::get(cx);
+                factories.canvas = Some(std::rc::Rc::new(|path, window, cx| {
+                    let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                    PaneItem {
+                        kind: PaneKind::Canvas,
+                        focus: view.focus_handle(cx),
+                        view: view.into(),
+                        title: std::rc::Rc::new(|_| "canvas".into()),
+                        unsaved: None,
+                    }
+                }));
+                cx.set_global(factories);
+                let path = dir.0.join("canvas.json");
+                workspace.update(cx, |ws, cx| {
+                    ws.open_tab(PaneKind::Canvas, path, None, None, window, cx)
+                });
+            });
+            cx.run_until_parked();
+            let button = cx.debug_bounds("canvas-agent").expect("its Agent button");
+            cx.simulate_click(button.center(), Default::default());
+            cx.run_until_parked();
+            workspace.read_with(cx, |ws, cx| {
+                ws.pane_agent(ws.focused_pane().unwrap(), cx)
+                    .expect("its agent")
+            })
+        }
+
         /// A Sign in button in a canvas' floating agent signs in where that
-        /// agent runs, this computer, while the workspace's only agent tab
+        /// agent runs, this computer, while the workspace's active agent
         /// follows another machine; a button in that tab still goes there.
         #[gpui_kit::test]
         fn a_sign_in_button_goes_where_its_agent_runs(cx: &mut TestAppContext) {
-            use crate::features::canvas::{CanvasEvent, CanvasView};
-            use crate::features::session::{SessionEvent, SessionView};
-            use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
-            use gpui_kit::{AppContext as _, Focusable as _};
+            use crate::features::session::SessionEvent;
             let hello = json!({"type":"hello", "version":1, "exec":true});
             let (workspace, mut cx, dir, fingerprint) = studio(cx, "canvas", hello);
-            let (remote, local) = cx.update(|window, cx| {
-                workspace.update(cx, |ws, cx| {
-                    let remote = ws.active_session().unwrap();
-                    let mut factories = PaneFactories::get(cx);
-                    factories.canvas = Some(std::rc::Rc::new(|path, window, cx| {
-                        let view = cx.new(|cx| CanvasView::open(path, window, cx));
-                        PaneItem {
-                            kind: PaneKind::Canvas,
-                            focus: view.focus_handle(cx),
-                            view: view.into(),
-                            title: std::rc::Rc::new(|_| "canvas".into()),
-                            unsaved: None,
-                        }
-                    }));
-                    cx.set_global(factories);
-                    ws.open_tab(
-                        PaneKind::Canvas,
-                        dir.0.join("canvas.json"),
-                        None,
-                        None,
-                        window,
-                        cx,
-                    );
-                    let pane = &ws.panes[&ws.focused_pane().unwrap()];
-                    let canvas = pane.item.view.clone().downcast::<CanvasView>().unwrap();
-                    let local =
-                        cx.new(|cx| SessionView::new(dir.0.clone(), None, window, cx, false));
-                    canvas.update(cx, |_, cx| {
-                        cx.emit(CanvasEvent::AgentStarted(local.clone()))
-                    });
-                    (remote, local)
-                })
+            let remote = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            let local = canvas_agent(&workspace, &dir, Default::default(), &mut cx);
+            workspace.read_with(&cx, |ws, cx| {
+                assert!(ws.active_machine(cx).is_some(), "the remote tab's")
             });
-            cx.run_until_parked();
             for (session, machine) in [(local, None), (remote, Some(fingerprint.as_str()))] {
                 session.update(&mut cx, |_, cx| cx.emit(SessionEvent::OpenProviders));
                 cx.run_until_parked();
@@ -2131,6 +2145,29 @@ mod tests {
                     .read_with(&cx, |view, _| assert_eq!(view.machine(), machine));
                 cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
             }
+        }
+
+        /// A sign-in saved on this computer reaches a canvas' floating agent
+        /// too: one that can't reload its credentials in place restarts.
+        #[gpui_kit::test]
+        fn a_sign_in_here_reaches_a_canvas_agent(cx: &mut TestAppContext) {
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "canvas-reload", hello);
+            let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+            let agent = canvas_agent(&workspace, &dir, starts.clone(), &mut cx);
+            // Only the canvas' agent is left to hear of it.
+            workspace.update(&mut cx, |ws, _| {
+                ws.panes.retain(|_, pane| pane.session.is_none());
+            });
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.open_providers_here(window, cx));
+            });
+            let before = starts.get();
+            sign_in(&workspace, &mut cx)
+                .update(&mut cx, |_, cx| cx.emit(ProvidersEvent::Changed(None)));
+            cx.run_until_parked();
+            assert_eq!(starts.get(), before + 1, "the canvas' agent restarted");
+            drop(agent);
         }
 
         /// A local tab's Sign in stays this computer's.
