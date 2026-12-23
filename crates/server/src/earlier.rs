@@ -41,9 +41,13 @@ pub fn page(file: &str, before: &str) -> Result<Value, String> {
         .ok_or("that place is not in this conversation")?;
     let mut messages = Vec::new();
     let mut remaining = BYTES - 2; // []
-    while messages.len() < COUNT
-        && let Some((entry, mut message)) = earlier.previous(at).map_err(unreadable)?
-    {
+    let mut ended = false;
+    while messages.len() < COUNT {
+        let Some((entry, mut message)) = earlier.previous(at).map_err(unreadable)? else {
+            // What is left was deleted: a cursor there would never move.
+            ended = true;
+            break;
+        };
         by_reference(&mut message, &mut |_, _, _| {});
         let size = match relay::compact_len(&message, remaining) {
             Some(size) => size,
@@ -58,7 +62,8 @@ pub fn page(file: &str, before: &str) -> Result<Value, String> {
         at = entry;
     }
     messages.reverse();
-    Ok(json!({"messages": messages, "historyBefore": earlier.cursor(at)}))
+    let before = earlier.cursor(at).filter(|_| !ended);
+    Ok(json!({"messages": messages, "historyBefore": before}))
 }
 
 /// `message`, larger than a whole page, with its long texts cut (each cut
@@ -96,6 +101,33 @@ fn shortened(mut message: Value, limit: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first message was deleted: nothing said is left before the next.
+    #[test]
+    fn a_conversation_whose_first_message_was_deleted_ends() {
+        let said = |id: &str, parent: Value| {
+            json!({"type": "message", "id": id, "parentId": parent,
+                "message": {"role": "user", "content": id, "timestamp": 1}})
+        };
+        let lines = [
+            json!({"type": "session", "version": 3, "id": "s1"}),
+            said("e1", Value::Null),
+            said("e2", json!("e1")),
+            said("e3", json!("e2")),
+            json!({"type": "context_edit", "id": "e4", "parentId": "e3", "targetId": "e1",
+                "replacement": null}),
+        ]
+        .map(|line| format!("{line}\n"));
+        let path =
+            std::env::temp_dir().join(format!("gss-earlier-{}", crate::local::token().unwrap()));
+        std::fs::write(&path, lines.concat()).unwrap();
+        let read = page(path.to_str().unwrap(), "e3");
+        std::fs::remove_file(&path).unwrap();
+        let read = read.unwrap();
+        assert_eq!(read["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(read["messages"][0]["content"], "e2");
+        assert_eq!(read["historyBefore"], Value::Null);
+    }
 
     #[test]
     fn a_message_over_a_page_is_cut_to_fit_keeping_what_it_is() {
