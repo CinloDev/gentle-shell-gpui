@@ -18,7 +18,7 @@ pub const CURSOR_LIMIT: usize = 256;
 /// Where to read what came before `shown`, what a snapshot sends of the
 /// conversation in `file`. `None` when nothing did, or it can't be told.
 pub fn cursor(file: &str, shown: &[Value]) -> Option<String> {
-    let earlier = Earlier::open(File::open(file).ok()?).ok()??;
+    let mut earlier = Earlier::open(File::open(file).ok()?).ok()??;
     // Quoted too: it takes the place kept for it in the snapshot.
     let cursor = earlier.start_of(shown)?;
     relay::compact_len(cursor, CURSOR_LIMIT + 2)?;

@@ -137,7 +137,7 @@ impl<R: Read + Seek> Earlier<R> {
     /// The entry the conversation `shown` starts at, as `get_messages` lists
     /// it or its newest part: what comes before it on the branch isn't
     /// shown. `None` when nothing does, or `shown` isn't on this branch.
-    pub fn start_of(&self, shown: &[Value]) -> Option<&str> {
+    pub fn start_of(&mut self, shown: &[Value]) -> Option<&str> {
         let mut unknown = 0;
         for message in shown.iter().filter(|message| message["role"] != "system") {
             if message["role"] == "compactionSummary" {
@@ -156,7 +156,7 @@ impl<R: Read + Seek> Earlier<R> {
                 continue;
             };
             for _ in 0..unknown {
-                at = self.path[..at].iter().rposition(Entry::speaks)?;
+                at = self.previous(at).ok()??.0;
             }
             return self.cursor(at);
         }
@@ -341,13 +341,22 @@ mod tests {
             "customType": "note", "content": "x", "timestamp": "2026-01-01T00:00:04.001Z"});
         let text = file(&entries);
         let shown = messages(&text).unwrap();
-        let earlier = open(&text);
+        let mut earlier = open(&text);
         assert_eq!(earlier.start_of(&shown), None, "nothing is missing");
         assert_eq!(earlier.start_of(&shown[2..]), Some("e3"));
         let mut live = shown.clone();
         live[3]["timestamp"] = json!(4);
         assert_eq!(earlier.start_of(&live[3..]), Some("e4"), "by the next one");
         assert_eq!(earlier.start_of(&[json!({"role": "user"})]), None);
+        // A deleted message between them isn't the one before.
+        entries.insert(4, said(6, Some(4)));
+        entries[5]["parentId"] = json!("e6");
+        entries.push(
+            json!({"type": "context_edit", "id": "e7", "parentId": "e5", "targetId": "e6",
+            "replacement": null}),
+        );
+        let text = file(&entries);
+        assert_eq!(open(&text).start_of(&live[3..]), Some("e4"));
     }
 
     #[test]

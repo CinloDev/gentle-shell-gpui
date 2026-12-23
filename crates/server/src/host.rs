@@ -1509,25 +1509,30 @@ impl Server {
     /// [`Self::remember_file_later`], waiting for the answer here.
     fn remember_file(&self, id: &str) {
         if let Some(AgentState { file, name, .. }) = self.read_agent_state(id) {
-            self.remember(id, file, name);
+            self.remember(id, None, file, name);
         }
     }
 
-    /// Whether session `id`'s agent is still `process`, neither asleep nor
-    /// started again since.
-    fn runs(&self, id: &str, process: &Weak<PiProcess>) -> bool {
-        let mut state = self.state.lock().unwrap();
-        let running = state.session(id).and_then(|found| found.process.as_ref());
-        running.is_some_and(|running| Weak::ptr_eq(&Arc::downgrade(running), process))
-    }
-
     /// Keep the conversation file and the name session `id`'s agent said it
-    /// has.
-    fn remember(&self, id: &str, file: Option<String>, name: Option<String>) {
+    /// has. With `from`, only while that is still its agent, neither asleep
+    /// nor started again since.
+    fn remember(
+        &self,
+        id: &str,
+        from: Option<&Weak<PiProcess>>,
+        file: Option<String>,
+        name: Option<String>,
+    ) {
         let mut state = self.state.lock().unwrap();
         let Some(session) = state.session(id) else {
             return;
         };
+        if let Some(from) = from {
+            let running = session.process.as_ref().map(Arc::downgrade);
+            if !running.is_some_and(|running| running.ptr_eq(from)) {
+                return;
+            }
+        }
         let renamed = name.is_some_and(|name| session.rename(&name));
         if file.is_some() && session.session_file != file {
             session.session_file = file;
@@ -4712,10 +4717,9 @@ impl Forwarder {
         {
             // Read from this file, which the server may not have heard of
             // yet (a `/resume` just now).
-            if let Some(server) = self.server.upgrade()
-                && server.runs(&self.session, &self.process)
-            {
-                server.remember(&self.session, Some(file.to_string()), None);
+            if let Some(server) = self.server.upgrade() {
+                let file = Some(file.to_string());
+                server.remember(&self.session, Some(&self.process), file, None);
             }
             snapshot["historyBefore"] = json!(before);
         }

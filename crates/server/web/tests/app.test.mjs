@@ -162,6 +162,16 @@ test('a result whose call is in an earlier page shows with it once it comes', ()
   assert.equal(c.tools.get('b').output, 'kept');
 });
 
+test('a call that ended before its page came shows how it ended', () => {
+  const { c, loadSnapshot, applyRecord, prepend } = transcriptModel();
+  loadSnapshot({ messages: [{ role: 'user', content: 'now' }], state: { isStreaming: true }, historyBefore: 'e5' });
+  applyRecord({ type: 'tool_execution_end', toolCallId: 'a', isError: false, result: { content: 'late' } });
+  assert.deepEqual(statuses(c), []);
+  prepend({ messages: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'a', name: 'read', arguments: {} }] }], historyBefore: null });
+  assert.deepEqual(statuses(c), [['a', 'done']]);
+  assert.equal(c.tools.get('a').output, 'late');
+});
+
 test('earlier shell and extension rows never share a name with the ones shown', () => {
   const { c, loadSnapshot, applyRecord, prepend } = transcriptModel();
   const shell = (output) => ({ role: 'bashExecution', command: 'ls', output });

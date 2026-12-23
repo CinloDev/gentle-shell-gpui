@@ -2403,6 +2403,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           touch(tool);
           noteTool(tool);
           if (r.isError) remember({ lead: `${toolTitle(tool.name)} failed`, code: toolSubject(tool.name, tool.args) });
+        } else if (c.before) {
+          // Its call is in an earlier page.
+          c.results.set(r.toolCallId, { ...r.result, isError: r.isError });
         }
         break;
       }
