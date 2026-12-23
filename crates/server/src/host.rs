@@ -1508,9 +1508,22 @@ impl Server {
 
     /// [`Self::remember_file_later`], waiting for the answer here.
     fn remember_file(&self, id: &str) {
-        let Some(AgentState { file, name, .. }) = self.read_agent_state(id) else {
-            return;
-        };
+        if let Some(AgentState { file, name, .. }) = self.read_agent_state(id) {
+            self.remember(id, file, name);
+        }
+    }
+
+    /// Whether session `id`'s agent is still `process`, neither asleep nor
+    /// started again since.
+    fn runs(&self, id: &str, process: &Weak<PiProcess>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let running = state.session(id).and_then(|found| found.process.as_ref());
+        running.is_some_and(|running| Weak::ptr_eq(&Arc::downgrade(running), process))
+    }
+
+    /// Keep the conversation file and the name session `id`'s agent said it
+    /// has.
+    fn remember(&self, id: &str, file: Option<String>, name: Option<String>) {
         let mut state = self.state.lock().unwrap();
         let Some(session) = state.session(id) else {
             return;
@@ -2623,6 +2636,35 @@ impl Server {
             } => self.attach(number, session, history_paging).map(|()| None),
             DeviceMessage::Detach { session } => {
                 self.detach(number, &session).map_err(Refusal::from)
+            }
+            // What was said before the messages a snapshot carried: read
+            // from the session's file, without its agent.
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if command["type"] == "get_earlier_history" => {
+                let file = {
+                    let mut state = self.state.lock().unwrap();
+                    state.attachment(number, &session).ok_or(NOT_ATTACHED)?;
+                    let found = state.session(&session).ok_or(NO_SESSION)?;
+                    found.session_file.clone()
+                };
+                let page = file
+                    .ok_or("the session has no conversation file".to_string())
+                    .and_then(|file| {
+                        let before = command["before"].as_str().unwrap_or_default();
+                        crate::earlier::page(&file, before)
+                    });
+                let record = match page {
+                    Ok(data) => {
+                        json!({"type":"response","command":command["type"],"success":true,"data":data})
+                    }
+                    Err(error) => {
+                        json!({"type":"response","command":command["type"],"success":false,"error":error})
+                    }
+                };
+                Ok(Some(wire::response(&session, &id, record)))
             }
             DeviceMessage::Request {
                 session,
@@ -4628,14 +4670,16 @@ impl Forwarder {
                         record["data"].clone(),
                         questions,
                     );
-                    if let Some(history) = &self.paging
-                        && history.refresh(self.tag, &mut snapshot).is_err()
-                    {
-                        // Keep the bounded fallback usable, but distinguish a storage
-                        // failure from a complete, unpaged conversation.
-                        snapshot["historyError"] = json!("paging_unavailable");
+                    if let Some(history) = &self.paging {
+                        if history.refresh(self.tag, &mut snapshot).is_err() {
+                            // Keep the bounded fallback usable, but distinguish a storage
+                            // failure from a complete, unpaged conversation.
+                            snapshot["historyError"] = json!("paging_unavailable");
+                        }
+                        self.send(snapshot, true)?;
+                    } else {
+                        self.deliver(&self.with_earlier(snapshot))?;
                     }
-                    self.send(snapshot, true)?;
                     for record in held {
                         self.forward(record)?;
                     }
@@ -4645,6 +4689,37 @@ impl Forwarder {
                 _ => held.push(record),
             }
         }
+    }
+
+    /// `snapshot` as it is sent, with where to read what came before its
+    /// messages (`historyBefore`): what a compaction summarized, or what the
+    /// line limit left out.
+    fn with_earlier(&self, mut snapshot: Value) -> Value {
+        let compacted = snapshot["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|m| m["role"] == "compactionSummary"));
+        // Its room is kept, so adding it never leaves out one more message.
+        snapshot["historyBefore"] = json!(" ".repeat(crate::earlier::CURSOR_LIMIT));
+        let mut snapshot = wire::bounded_session_message(snapshot, true);
+        let Some(fields) = snapshot.as_object_mut() else {
+            return snapshot;
+        };
+        fields.remove("historyBefore");
+        let file = snapshot["state"]["sessionFile"].as_str();
+        if (compacted || snapshot["omittedMessages"].is_number())
+            && let (Some(file), Some(messages)) = (file, snapshot["messages"].as_array())
+            && let Some(before) = crate::earlier::cursor(file, messages)
+        {
+            // Read from this file, which the server may not have heard of
+            // yet (a `/resume` just now).
+            if let Some(server) = self.server.upgrade()
+                && server.runs(&self.session, &self.process)
+            {
+                server.remember(&self.session, Some(file.to_string()), None);
+            }
+            snapshot["historyBefore"] = json!(before);
+        }
+        snapshot
     }
 
     /// The next record, or why there is none: a tap closed while its agent
@@ -4747,11 +4822,15 @@ impl Forwarder {
         self.send(message, history)
     }
 
+    /// [`Self::deliver`] `message`, kept under the line limit.
+    fn send(&self, message: Value, history: bool) -> Result<(), End> {
+        self.deliver(&wire::bounded_session_message(message, history))
+    }
+
     /// Send `message` once the client has caught up to [`WINDOW`], unless
     /// its backlog overflows, its connection closes, or its agent hibernated
     /// first.
-    fn send(&self, message: Value, history: bool) -> Result<(), End> {
-        let message = wire::bounded_session_message(message, history);
+    fn deliver(&self, message: &Value) -> Result<(), End> {
         while self.connection.unsent() > WINDOW {
             if self.gate.parked() {
                 return Err(End::Parked);
@@ -4763,7 +4842,7 @@ impl Forwarder {
             }
             std::thread::sleep(WAIT_STEP);
         }
-        self.gate.send(&self.connection, &message)
+        self.gate.send(&self.connection, message)
     }
 }
 
