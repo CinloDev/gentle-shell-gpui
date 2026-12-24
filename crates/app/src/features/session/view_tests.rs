@@ -805,6 +805,57 @@ fn the_agent_card_draws_the_whole_model_id(cx: &mut TestAppContext) {
     );
 }
 
+/// The detail pane takes the width it declares in the Agents window: the
+/// detail and its model line span the pane instead of shrinking to the
+/// width of their content (issue #1485).
+#[gpui::test]
+fn the_agent_detail_pane_fills_its_width(cx: &mut TestAppContext) {
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |view, cx| view.open_agents_panel(AgentsTab::Agents, cx));
+    cx.run_until_parked();
+    // Wide enough for the pane to take its 420 px maximum.
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(800.)));
+    cx.update(|window, _| window.set_rem_size(px(16.)));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+
+    let pane = cx.debug_bounds("agents-detail").expect("detail pane drawn");
+    let card = cx
+        .debug_bounds("agent-detail-card")
+        .expect("detail card drawn");
+    let model = cx
+        .debug_bounds("agent-detail-model-anthropic/claude-sonnet-4")
+        .expect("the model line");
+    assert!(
+        pane.size.width >= px(400.),
+        "the detail pane took {:?}",
+        pane.size.width
+    );
+    // The pane's 1 px left edge and its p_5 (20 px a side at 100 % UI size).
+    let left = pane.origin.x + px(1.) + px(20.);
+    let right = pane.origin.x + pane.size.width - px(20.);
+    assert!(
+        (card.origin.x - left).abs() < px(1.),
+        "the detail starts at the pane's padding, got {:?} vs {:?}",
+        card.origin.x,
+        left
+    );
+    assert!(
+        ((card.origin.x + card.size.width) - right).abs() < px(1.),
+        "the detail fills the pane's width, got {:?} vs {:?}",
+        card.origin.x + card.size.width,
+        right
+    );
+    // The model line runs to the same edge, so a long id is not cut in a
+    // strip of the pane.
+    assert!(
+        ((model.origin.x + model.size.width) - right).abs() < px(1.),
+        "the model line ends at the pane's padding, got {:?} vs {:?}",
+        model.origin.x + model.size.width,
+        right
+    );
+}
+
 /// A helper's activity opens in the docked panel when it shows the agent,
 /// else in the Agents window on its Activity tab with that helper selected.
 #[gpui::test]
