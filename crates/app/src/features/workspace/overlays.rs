@@ -1948,12 +1948,11 @@ mod tests {
                 Some("GentleWorkspace"),
             )]);
         });
-        let (window, _) = cx
-            .update(|cx| {
-                let workspace = workspace.clone();
-                gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         let pane = cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
@@ -2033,12 +2032,11 @@ mod tests {
                 Some("GentleWorkspace"),
             )]);
         });
-        let (window, _) = cx
-            .update(|cx| {
-                let workspace = workspace.clone();
-                gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
