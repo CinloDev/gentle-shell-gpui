@@ -17,7 +17,7 @@ pub(crate) const BACK_TAB: &[u8] = b"\x1b[Z";
 /// here; the window's Root binds them to focus traversal.
 pub(crate) const CONTEXT: &str = "Terminal";
 
-actions!(terminal, [Complete, BackTab, Copy, Paste]);
+actions!(terminal, [Complete, BackTab, Copy, Paste, PasteOrCtrlV]);
 
 /// Ctrl+V, the paste key a program inside reads (pi, Gentle Shell): on macOS
 /// the pane hands ⌘V over as it while a full-screen program runs.
@@ -47,10 +47,12 @@ crate::app::shortcuts::define_shortcuts! {
     ("Terminal", "Copy selection (alternative)", "ctrl-insert", Copy, Some(CONTEXT)),
     #[cfg(not(target_os = "macos"))]
     ("Terminal", "Paste (alternative)", "shift-insert", Paste, Some(CONTEXT)),
-    // Windows terminals also paste on a plain Ctrl+V; elsewhere it stays the
-    // shell's (^V, quoted insert).
+    // Windows terminals also paste on a plain Ctrl+V at the shell prompt;
+    // while a full-screen program holds the alternate screen it is handed
+    // over as ^V (Vim's block selection), as it is everywhere on Linux
+    // (quoted insert). Which one is decided when the key is pressed.
     #[cfg(windows)]
-    ("Terminal", "Paste (Windows)", "ctrl-v", Paste, Some(CONTEXT)),
+    ("Terminal", "Paste (Windows)", "ctrl-v", PasteOrCtrlV, Some(CONTEXT)),
     // Off macOS the Root binds Ctrl+C to Copy; in a terminal it is the
     // shell's interrupt, even while text is selected elsewhere in the window.
     #[cfg(not(target_os = "macos"))]
@@ -362,7 +364,8 @@ mod tests {
     /// A focused terminal's copy and paste keys copy its own selection and
     /// paste to the shell: they outrank the Root's Copy (text selected
     /// elsewhere in the window) and the app's Ctrl+Insert / Shift+Insert for
-    /// text fields. Linux keeps Ctrl+V for the shell.
+    /// text fields. Linux keeps Ctrl+V for the shell; Windows gives it its
+    /// own action (see `ctrl_v_reaches_a_full_screen_program`).
     #[gpui::test]
     fn clipboard_keys_in_a_focused_terminal_are_its_own(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -370,11 +373,6 @@ mod tests {
         cx.update(super::bind_keys);
         let (copy, paste): (&[&'static str], &[&'static str]) = if cfg!(target_os = "macos") {
             (&["cmd-c"], &["cmd-v"])
-        } else if cfg!(windows) {
-            (
-                &["ctrl-shift-c", "ctrl-insert"],
-                &["ctrl-shift-v", "shift-insert", "ctrl-v"],
-            )
         } else {
             (
                 &["ctrl-shift-c", "ctrl-insert"],
@@ -397,6 +395,32 @@ mod tests {
         }
         if cfg!(target_os = "linux") {
             assert_eq!(route(cx, "ctrl-v", &["Root", "Terminal"]), None);
+        }
+    }
+
+    /// On Windows a plain Ctrl+V goes to its own action, which pastes at the
+    /// shell prompt and hands a full-screen program its ^V (Vim's block
+    /// selection, tmux, less) when the key is pressed; elsewhere it is not
+    /// bound and stays the shell's. The other paste keys always paste.
+    #[gpui::test]
+    fn ctrl_v_reaches_a_full_screen_program(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::app::bind_app_shortcuts);
+        cx.update(super::bind_keys);
+        let ctrl_v = if cfg!(windows) {
+            Some("terminal::PasteOrCtrlV")
+        } else {
+            None
+        };
+        assert_eq!(route(cx, "ctrl-v", &["Root", "Terminal"]), ctrl_v);
+        if !cfg!(target_os = "macos") {
+            for key in ["ctrl-shift-v", "shift-insert"] {
+                assert_eq!(
+                    route(cx, key, &["Root", "Terminal"]),
+                    Some("terminal::Paste"),
+                    "{key}"
+                );
+            }
         }
     }
 

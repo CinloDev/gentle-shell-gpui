@@ -4293,6 +4293,7 @@
   "keymap.action.terminal::Complete": "Completar",
   "keymap.action.terminal::Copy": "Copiar la selección",
   "keymap.action.terminal::Paste": "Pegar",
+  "keymap.action.terminal::PasteOrCtrlV": "Pegar o enviar Ctrl+V",
   "settings.appearance.layout.tool.files": "Archivos",
   "settings.appearance.layout.tool.git": "Git",
   "settings.appearance.layout.tool.history": "Historial de Git",

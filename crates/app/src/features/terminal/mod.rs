@@ -1186,13 +1186,13 @@ impl TerminalView {
         }
     }
 
-    /// Paste (⌘V; Ctrl+Shift+V or Shift+Insert off macOS, Ctrl+V too on
-    /// Windows): the clipboard's text to the shell, bracketed when the
-    /// program asked for it; an image and no text is handed over as Ctrl+V on
-    /// macOS while a full-screen program that didn’t ask for pastes runs (the
-    /// alternate screen, without bracketed paste), or else saved for the shell
-    /// and typed as its path so resting the pointer on the path shows the
-    /// picture.
+    /// Paste (⌘V; Ctrl+Shift+V or Shift+Insert off macOS, and Windows'
+    /// Ctrl+V at the shell prompt through [`Self::paste_or_ctrl_v`]): the
+    /// clipboard's text to the shell, bracketed when the program asked for it;
+    /// an image and no text is handed over as Ctrl+V on macOS while a
+    /// full-screen program that didn’t ask for pastes runs (the alternate
+    /// screen, without bracketed paste), or else saved for the shell and typed
+    /// as its path so resting the pointer on the path shows the picture.
     fn paste(&mut self, _: &keys::Paste, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
         let Some(item) = cx.read_from_clipboard() else {
@@ -1202,6 +1202,25 @@ impl TerminalView {
             ClipboardPaste::Text(text) => self.paste_text(&text, cx),
             ClipboardPaste::Images(images) => self.paste_images(images, window, cx),
             ClipboardPaste::Nothing => {}
+        }
+    }
+
+    /// Windows' plain Ctrl+V: a paste at the shell prompt, but the program's
+    /// own ^V (Vim's block selection, tmux, less) while it holds the
+    /// alternate screen. Decided from the live mode when the key is pressed,
+    /// not from the key context of the last frame: the program can switch
+    /// screens after that frame was drawn.
+    fn paste_or_ctrl_v(
+        &mut self,
+        _: &keys::PasteOrCtrlV,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modes().contains(Mode::ALT_SCREEN) {
+            self.drop_first_interrupt(cx);
+            self.shell_key(keys::CTRL_V, cx);
+        } else {
+            self.paste(&keys::Paste, window, cx);
         }
     }
 
@@ -2328,6 +2347,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_keystroke))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::paste_or_ctrl_v))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), window, cx);
             }))
@@ -2751,6 +2771,132 @@ mod tests {
         assert_eq!(
             notices, 1,
             "a refused image paste must show a short notice explaining why"
+        );
+    }
+
+    /// Windows' Ctrl+V action reads the screen when the key is pressed: with
+    /// text on the clipboard, a full-screen program holding the alternate
+    /// screen gets ^V and not the text, and once it leaves that screen the
+    /// same key pastes the text at the prompt.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_v_sends_ctrl_v_to_a_full_screen_program_and_pastes_at_the_prompt(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        use base64::Engine as _;
+        use gpui_kit::{AppContext as _, ClipboardItem, Focusable as _};
+        use pi_rpc::remote::{Connection, Stream};
+
+        /// The remote program writes `output`; waits until the pane's
+        /// alternate screen is `alt_screen`.
+        fn program_writes(
+            output: &[u8],
+            alt_screen: bool,
+            peer: &mut TcpStream,
+            view: &gpui_kit::Entity<super::TerminalView>,
+            cx: &mut VisualTestContext,
+        ) {
+            let data = base64::engine::general_purpose::STANDARD.encode(output);
+            writeln!(
+                peer,
+                "{}",
+                serde_json::json!({
+                    "type": "terminal_output", "terminal": "shell", "data": data
+                })
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if view.read_with(cx, |view, _| view.modes().contains(super::Mode::ALT_SCREEN))
+                    == alt_screen
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the remote program never switched to alternate screen = {alt_screen}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Presses Windows' Ctrl+V and returns the terminal input the relay
+        /// received for it, decoded.
+        fn press_ctrl_v(
+            peer: &mut TcpStream,
+            view: &gpui_kit::Entity<super::TerminalView>,
+            cx: &mut VisualTestContext,
+        ) -> Vec<u8> {
+            cx.update(|window, cx| {
+                window.activate_window();
+                view.focus_handle(cx).focus(window, cx);
+                window.dispatch_action(Box::new(super::keys::PasteOrCtrlV), cx);
+            });
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let mut received = Vec::new();
+            let mut buf = [0u8; 256];
+            while Instant::now() < deadline {
+                cx.run_until_parked();
+                while let Ok(n) = peer.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&buf[..n]);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            String::from_utf8_lossy(&received)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|message| message["type"].as_str() == Some("terminal_input"))
+                .filter_map(|message| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(message["data"].as_str()?)
+                        .ok()
+                })
+                .flatten()
+                .collect()
+        }
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let mut built = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let terminal =
+                    crate::features::remote::RelayTerminal::for_test(connection, "shell");
+                super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+            });
+            built = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = built.expect("the terminal was built");
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("hello".into())));
+
+        // The remote program takes the alternate screen.
+        program_writes(b"\x1b[?1049h", true, &mut peer, &view, cx);
+        assert_eq!(
+            press_ctrl_v(&mut peer, &view, cx),
+            super::keys::CTRL_V,
+            "a full-screen program gets ^V, not the clipboard's text"
+        );
+
+        // It leaves it: the shell prompt again.
+        program_writes(b"\x1b[?1049l", false, &mut peer, &view, cx);
+        assert_eq!(
+            press_ctrl_v(&mut peer, &view, cx),
+            b"hello",
+            "at the prompt Ctrl+V pastes the clipboard's text"
         );
     }
 
