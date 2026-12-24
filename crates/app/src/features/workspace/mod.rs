@@ -1077,7 +1077,15 @@ impl Workspace {
             device,
         } = request;
         if let Some(folder) = folder {
+            // Only a folder opens nothing to type in: `gsd` typed in the
+            // floating terminal leaves the keyboard there.
+            let typed_in = (prompt.is_none() && url.is_none() && device.is_none())
+                .then(|| self.focused_floating_terminal(window, cx))
+                .flatten();
             self.show_folder(folder, window, cx);
+            if let Some(terminal) = typed_in {
+                terminal.focus(window, cx);
+            }
         }
         if let Some(prompt) = prompt {
             let root = self.root();
