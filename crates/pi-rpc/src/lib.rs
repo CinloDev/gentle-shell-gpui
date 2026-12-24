@@ -37,6 +37,8 @@ pub use launch::{
     resolve_backend_with, resolve_node, set_extensions, set_extra_path, set_login_path_file,
     set_path_fallback, set_system_prompt, split_args, version_output, version_stderr,
 };
+#[cfg(unix)]
+pub use process::foreground_cwd;
 pub use process::{process_cwd, redirection_guard};
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
 pub use stderr_tail::StderrTail;
